@@ -12,8 +12,7 @@
   <a href="https://github.com/mananjp/a2a-firewall/actions/workflows/test.yml"><img src="https://img.shields.io/github/actions/workflow/status/mananjp/a2a-firewall/test.yml?branch=main&style=for-the-badge&label=CI" alt="CI" /></a>
   <img src="https://img.shields.io/badge/OpenTelemetry-Enabled-orange?style=for-the-badge&logo=opentelemetry" alt="OpenTelemetry" />
 </p>
-
----
+<a href="https://pepy.tech/projects/a2a-firewall-sdk"><img src="https://static.pepy.tech/personalized-badge/a2a-firewall-sdk?period=total&units=INTERNATIONAL_SYSTEM&left_color=BLACK&right_color=GREEN&left_text=downloads" alt="PyPI Downloads"></a>
 
 ## 🌐 Executive Summary
 
