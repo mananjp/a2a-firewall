@@ -7,7 +7,7 @@
 
 import { createHash, createHmac, randomBytes } from 'crypto';
 import nacl from 'tweetnacl';
-import type { DelegationToken, VerifyResult } from './types';
+import type { DelegationToken, VerifyResult } from './types.js';
 
 // ---------------------------------------------------------------------------
 // SHA-256
@@ -43,7 +43,9 @@ export function hexToPublicKey(hex: string): Uint8Array {
 
 export function hexToPrivateKey(hex: string): Uint8Array {
   const bytes = Buffer.from(hex, 'hex');
-  if (bytes.length !== 64) throw new Error(`Invalid Ed25519 private key: expected 64 bytes, got ${bytes.length}`);
+  // 32-byte seed: the format Python and most other tools produce
+  if (bytes.length === 32) return nacl.sign.keyPair.fromSeed(new Uint8Array(bytes)).secretKey;
+  if (bytes.length !== 64) throw new Error(`Invalid Ed25519 private key: expected 32 or 64 bytes, got ${bytes.length}`);
   return new Uint8Array(bytes);
 }
 
@@ -77,13 +79,42 @@ export function verifyEd25519(publicKeyHex: string, signatureHex: string, messag
 // Message hashing & chain
 // ---------------------------------------------------------------------------
 
+/**
+ * Serialize JSON exactly like the server's Python
+ * `json.dumps(value, sort_keys=True, separators=(",", ":"))`.
+ * The signature covers these bytes, so any difference makes it invalid.
+ */
+export function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+  if (value !== null && typeof value === 'object') {
+    const obj = value as Record<string, unknown>;
+    const keys = Object.keys(obj).sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
+    return `{${keys.map((k) => `${canonicalJson(k)}:${canonicalJson(obj[k])}`).join(',')}}`;
+  }
+  if (typeof value === 'number' && value !== 0 && Math.abs(value) < 1e-4) {
+    // Python switches to exponents earlier than JS and pads them: 1e-05
+    return value.toExponential().replace(/e-(\d)$/, 'e-0$1');
+  }
+  // Python escapes everything outside printable ASCII
+  return JSON.stringify(value).replace(
+    /[\u007f-\uffff]/g,
+    (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`,
+  );
+}
+
 export function computeMessageHash(
   payload: Record<string, unknown>,
   senderId: string,
   receiverId: string,
   timestamp: number,
 ): string {
-  const canonical = JSON.stringify({ payload, sender: senderId, receiver: receiverId, ts: timestamp });
+  // Round-trip first so the hash covers what is actually sent (no undefined, Dates as strings)
+  const wirePayload = JSON.parse(JSON.stringify(payload));
+  // The server reads the timestamp as a float, which Python prints with ".0"
+  const ts = Number.isInteger(timestamp) ? `${timestamp}.0` : canonicalJson(timestamp);
+  const canonical =
+    `{"payload":${canonicalJson(wirePayload)},"receiver":${canonicalJson(receiverId)}` +
+    `,"sender":${canonicalJson(senderId)},"ts":${ts}}`;
   return sha256Hex(canonical);
 }
 

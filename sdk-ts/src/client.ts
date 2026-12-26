@@ -14,8 +14,8 @@ import type {
   VerifyResult,
   DelegationToken,
   Violation,
-} from './types';
-import { FirewallBlockedError } from './types';
+} from './types.js';
+import { FirewallBlockedError } from './types.js';
 import {
   generateEd25519Keypair,
   signMessage,
@@ -28,7 +28,7 @@ import {
   tokenToCompact,
   tokenFromCompact,
   verifyDelegationToken,
-} from './crypto';
+} from './crypto.js';
 
 // Lazy-loaded OTel module — no-op when @opentelemetry/api is missing
 let _otel: any;
@@ -116,6 +116,7 @@ export class A2AFirewall {
     messageHash: string;
     chainHash: string;
     signature: string;
+    timestamp: number;
   } {
     const now = Date.now() / 1000;
     const messageHash = computeMessageHash(payload, this.config.agentId!, receiverId, now);
@@ -127,7 +128,7 @@ export class A2AFirewall {
     }
 
     this.chainHash = chainHash;
-    return { messageHash, chainHash, signature };
+    return { messageHash, chainHash, signature, timestamp: now };
   }
 
   // ---------------------------------------------------------------------------
@@ -161,7 +162,7 @@ export class A2AFirewall {
 
   async send(options: SendOptions): Promise<FirewallResponse> {
     const taskId = crypto.randomUUID();
-    const { messageHash, chainHash, signature } = this.signPayload(options.payload, options.receiverAgentId);
+    const { messageHash, signature, timestamp } = this.signPayload(options.payload, options.receiverAgentId);
 
     // Get public key from private key
     let senderPublicKey = '';
@@ -184,9 +185,11 @@ export class A2AFirewall {
       declared_intent: options.declaredIntent,
       trace_id: this.ctx.trace_id,
       parent_span_id: this.ctx.span_id,
-      sdk_version: '0.5.0-ts',
+      sdk_version: '0.5.1-ts',
       depth: options.depth ?? 0,
       sender_signature: signature,
+      message_hash: messageHash,
+      timestamp,
       sender_public_key: senderPublicKey,
     };
 
@@ -197,7 +200,7 @@ export class A2AFirewall {
     // ── OTel (auto when @opentelemetry/api installed) ──
     let span: any;
     if (_otel) {
-      const tracer = _otel.trace.getTracer('a2a-firewall-sdk', '0.5.0');
+      const tracer = _otel.trace.getTracer('a2a-firewall-sdk', '0.5.1');
       span = tracer.startSpan('firewall.inspect', {
         kind: _otel.SpanKind.CLIENT,
         attributes: { task_type: options.taskType, receiver_agent_id: options.receiverAgentId },

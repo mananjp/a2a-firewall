@@ -86,6 +86,8 @@ export interface InspectRequest {
   sdk_version: string;
   depth: number;
   sender_signature?: string;
+  message_hash?: string;
+  timestamp?: number;
   sender_public_key?: string;
   delegation_token?: string;
   declared_intent?: string;

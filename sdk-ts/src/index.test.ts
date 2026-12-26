@@ -31,6 +31,12 @@ describe('Ed25519 Signing & Verification', () => {
     expect(invalid).toBe(false);
   });
 
+  it('accepts a 32-byte seed as the private key', () => {
+    const { privateKey } = generateEd25519Keypair();
+    const msgHex = 'ab'.repeat(32);
+    expect(signMessage(privateKey.slice(0, 64), msgHex)).toBe(signMessage(privateKey, msgHex));
+  });
+
   it('computes deterministic message hash and chain hash', () => {
     const payload = { query: 'test query', count: 5 };
     const sender = 'agent-1';
@@ -315,3 +321,24 @@ describe('A2AFirewall Client', () => {
 });
 
 
+
+describe('message hash matches the Python server', () => {
+  // Expected values come from a2a_firewall.core.signing.compute_message_hash
+  const payload = {
+    z: 1,
+    a: { 'é': 'नमस्ते 😀', b: [1.5, 0.00001, 1e21, 0, -3, true, null] },
+    s: 'quote " \\ \n \u007f',
+  };
+  it.each([
+    [1700000000.123, '7da8a0e371cec0cbaa087961b59737114b71beeb1db1791f97efccd2fecc1c28'],
+    [1700000000, '3c7401f371df0623de071045cca0df2c21e770eb11411a1e8f5478e4ee60b612'],
+  ])('ts=%s', (ts, expected) => {
+    expect(computeMessageHash(payload, 'agent-a', 'agent-b', ts)).toBe(expected);
+  });
+
+  it('ignores undefined fields, which are never sent', () => {
+    expect(computeMessageHash({ a: 1, b: undefined }, 's', 'r', 1.5)).toBe(
+      computeMessageHash({ a: 1 }, 's', 'r', 1.5),
+    );
+  });
+});

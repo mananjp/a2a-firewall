@@ -24,8 +24,8 @@
  *   });
  */
 
-export { A2AFirewall } from './client';
-export { FirewallConfig, FirewallResponse, FirewallBlockedError, DelegationToken } from './types';
+export { A2AFirewall } from './client.js';
+export { FirewallConfig, FirewallResponse, FirewallBlockedError, DelegationToken } from './types.js';
 export {
   generateEd25519Keypair,
   hexToPublicKey,
@@ -40,4 +40,4 @@ export {
   verifyDelegationToken,
   tokenToCompact,
   tokenFromCompact,
-} from './crypto';
+} from './crypto.js';
