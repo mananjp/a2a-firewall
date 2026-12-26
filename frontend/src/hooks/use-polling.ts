@@ -60,7 +60,10 @@ export function usePolling<T>(
       const c = new AbortController();
       fetcherRef
         .current(c.signal)
-        .then((d) => setData(d))
+        .then((d) => {
+          setData(d);
+          setError(null);
+        })
         .catch((e: Error) => {
           if (e.name !== "AbortError") setError(e);
         });

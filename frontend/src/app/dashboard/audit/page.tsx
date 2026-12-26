@@ -4,6 +4,7 @@ import { useState, useCallback } from "react";
 import { audit, demo, enterpriseAudit } from "@/lib/api";
 import type { AuditChainExport, TaskAuditChain } from "@/lib/api";
 import { usePolling } from "@/hooks/use-polling";
+import { LoadError } from "@/components/ui/load-error";
 import type { EnterpriseAuditLogItem } from "@/lib/types";
 import { PageHeader } from "@/components/layout/page-header";
 import { Card } from "@/components/ui/card";
@@ -47,6 +48,7 @@ export default function AuditPage() {
   const {
     data: systemAuditData,
     loading: systemAuditLoading,
+    error: systemAuditError,
     refresh: refreshSystemAudit,
   } = usePolling<{ workspace_id: string; total: number; count: number; logs: EnterpriseAuditLogItem[] }>(
     useCallback(
@@ -64,6 +66,7 @@ export default function AuditPage() {
   const {
     data: chainData,
     loading: chainLoading,
+    error: chainError,
     refresh: refreshChain,
   } = usePolling<AuditChainExport>(
     useCallback((_signal) => audit.listChains(100), []),
@@ -138,6 +141,8 @@ export default function AuditPage() {
           )}
         </div>
       </div>
+
+      <LoadError error={activeTab === "system" ? systemAuditError : chainError} />
 
       {/* Tabs */}
       <div className="flex border-b border-hairline gap-2">

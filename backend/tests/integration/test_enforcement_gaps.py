@@ -199,23 +199,103 @@ def test_signature_enforced_over_http(http: httpx.Client, mesh: dict[str, Any]) 
 
 # --- IP allowlist ------------------------------------------------------------
 
+ADMIN_IP = "198.51.100.7"
+AGENT_IP = "203.0.113.7"
+OTHER_IP = "192.0.2.99"
+
+
+def _from(ip: str, *creds: dict[str, str]) -> dict[str, str]:
+    headers = {"X-Forwarded-For": ip}
+    for c in creds:
+        headers.update(c)
+    return headers
+
+
+@pytest.fixture
+def admin(http: httpx.Client) -> dict[str, Any]:
+    """A signed-in dashboard user. The dashboard sends the session and workspace key together."""
+    r = http.post(
+        "/v1/auth/register",
+        json={
+            "email": f"admin-{uuid.uuid4().hex}@example.com",
+            "password": uuid.uuid4().hex + "Aa1!",
+        },
+    )
+    r.raise_for_status()
+    body = r.json()
+    session = body["session_token"]
+    creds = {**_auth(body["api_key"]), "X-Workspace-Key": body["api_key"]}
+    r = http.post("/v1/agents", headers=creds, json={"name": "a"})
+    r.raise_for_status()
+    return {
+        "browser": {**creds, "X-Session-Token": session},
+        "agent": _auth(r.json()["api_key"]),
+        "every_login": [
+            _auth(session),
+            _auth(body["api_key"]),
+            {**creds, "X-Session-Token": session},
+            {**_auth("junk"), "X-Workspace-Key": body["api_key"]},
+            {**_auth("junk"), "X-Session-Token": session},
+        ],
+    }
+
+
+def _allow(http: httpx.Client, admin: dict[str, Any], ip: str, scope: str, **extra: Any) -> Any:
+    return http.post(
+        "/v1/network/ip-allowlist",
+        headers=_from(ADMIN_IP, admin["browser"]),
+        json={"cidr_or_ip": ip, "label": "x", "scope": scope, **extra},
+    )
+
+
+def _is_ip_blocked(r: httpx.Response) -> bool:
+    return r.status_code == 403 and r.json().get("error", {}).get("code") == "IP_FORBIDDEN"
+
 
 @pytest.mark.parametrize("expires_at", [None, "2099-01-01T00:00:00Z"])
-def test_ip_allowlist_applies_to_workspace_keys(
-    http: httpx.Client, mesh: dict[str, Any], expires_at: str | None
+def test_agent_allowlist_does_not_lock_out_the_dashboard(
+    http: httpx.Client, admin: dict[str, Any], expires_at: str | None
 ) -> None:
-    r = http.post(
-        "/v1/network/ip-allowlist",
-        headers=_auth(mesh["ws_key"]),
-        json={"cidr_or_ip": "203.0.113.7", "label": "office", "expires_at": expires_at},
-    )
-    assert r.status_code == 200, r.text
+    assert _allow(http, admin, AGENT_IP, "api", expires_at=expires_at).status_code == 200
 
-    for headers in (
-        _auth(mesh["ws_key"]),
-        _auth(mesh["agent_key"]),
-        {**_auth("junk"), "X-Workspace-Key": mesh["ws_key"]},
-    ):
-        r = http.get("/v1/workspaces/me", headers=headers)
-        assert r.status_code == 403, r.text
-        assert r.json()["error"]["code"] == "IP_FORBIDDEN"
+    evidence = "/v1/evidence/00000000-0000-0000-0000-000000000000"
+    assert _is_ip_blocked(http.get(evidence, headers=_from(OTHER_IP, admin["agent"])))
+    assert not _is_ip_blocked(http.get(evidence, headers=_from(AGENT_IP, admin["agent"])))
+
+    for login in admin["every_login"]:
+        for path in ("/v1/review", "/v1/network/ip-allowlist"):
+            r = http.get(path, headers=_from(OTHER_IP, login))
+            assert r.status_code == 200, r.text
+
+
+@pytest.mark.parametrize("scope", ["dashboard", "all"])
+def test_dashboard_allowlist_covers_every_login(
+    http: httpx.Client, admin: dict[str, Any], scope: str
+) -> None:
+    assert _allow(http, admin, ADMIN_IP, scope).status_code == 200
+
+    for login in admin["every_login"]:
+        assert _is_ip_blocked(http.get("/v1/review", headers=_from(OTHER_IP, login)))
+        assert http.get("/v1/review", headers=_from(ADMIN_IP, login)).status_code == 200
+
+
+def test_admin_cannot_lock_themselves_out(http: httpx.Client, admin: dict[str, Any]) -> None:
+    path, headers = "/v1/network/ip-allowlist", _from(ADMIN_IP, admin["browser"])
+
+    refused = _allow(http, admin, AGENT_IP, "all")
+    assert refused.status_code == 409
+    assert ADMIN_IP in refused.json()["detail"]
+    assert http.get(path, headers=headers).json() == []  # nothing was saved
+
+    own = _allow(http, admin, ADMIN_IP, "dashboard").json()["id"]
+    office = _allow(http, admin, AGENT_IP, "dashboard")
+    assert office.status_code == 200
+
+    assert http.delete(f"{path}/{own}", headers=headers).status_code == 409
+    r = http.patch(f"{path}/{own}", headers=headers, json={"is_enabled": False})
+    assert r.status_code == 409
+    assert len(http.get(path, headers=headers).json()) == 2
+
+    # Fine once nothing else restricts the dashboard
+    assert http.delete(f"{path}/{office.json()['id']}", headers=headers).status_code == 200
+    assert http.delete(f"{path}/{own}", headers=headers).status_code == 200

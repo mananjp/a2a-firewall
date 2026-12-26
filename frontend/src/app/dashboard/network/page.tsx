@@ -2,6 +2,7 @@
 
 import { useState, useCallback, useEffect } from "react";
 import { usePolling } from "@/hooks/use-polling";
+import { LoadError } from "@/components/ui/load-error";
 import { network } from "@/lib/api";
 import type { IpAllowlistEntryItem, NetworkAccessRuleItem } from "@/lib/types";
 import { Header } from "@/components/layout/header";
@@ -35,7 +36,7 @@ export default function NetworkPage() {
   // Form states
   const [newCidr, setNewCidr] = useState("");
   const [newLabel, setNewLabel] = useState("");
-  const [newScope, setNewScope] = useState("all");
+  const [newScope, setNewScope] = useState("api");
   const [newExpirationHours, setNewExpirationHours] = useState("0");
 
   const [newRulePriority, setNewRulePriority] = useState("100");
@@ -56,6 +57,7 @@ export default function NetworkPage() {
   const {
     data: allowlist,
     loading: allowlistLoading,
+    error: allowlistError,
     refresh: refreshAllowlist,
   } = usePolling<IpAllowlistEntryItem[]>(
     useCallback((_signal) => network.ipAllowlist(), []),
@@ -65,6 +67,7 @@ export default function NetworkPage() {
   const {
     data: rules,
     loading: rulesLoading,
+    error: rulesError,
     refresh: refreshRules,
   } = usePolling<NetworkAccessRuleItem[]>(
     useCallback((_signal) => network.rules(), []),
@@ -176,6 +179,7 @@ export default function NetworkPage() {
                 onClick={() => {
                   setNewCidr(myIp);
                   setNewLabel("My Workstation IP");
+                  setNewScope("dashboard");
                   setIsAddingIp(true);
                 }}
                 className="flex items-center gap-1.5 font-mono text-xs"
@@ -202,6 +206,8 @@ export default function NetworkPage() {
           </div>
         }
       />
+
+      <LoadError error={allowlistError ?? rulesError} />
 
       {/* Tabs */}
       <div className="flex border-b border-hairline gap-2">
@@ -247,7 +253,11 @@ export default function NetworkPage() {
                 <span>Authorized IP Addresses &amp; Subnets</span>
               </div>
               <Badge variant="outline" className="text-[10px] font-mono">
-                {allowlist && allowlist.length > 0 ? "Allowlist Enforced" : "Open Access (No Filter)"}
+                {!allowlist
+                  ? "Unknown"
+                  : allowlist.some((e) => e.is_enabled && !e.is_expired)
+                    ? "Allowlist Enforced"
+                    : "Open Access (No Filter)"}
               </Badge>
             </CardTitle>
           </CardHeader>
@@ -551,9 +561,9 @@ export default function NetworkPage() {
                     onChange={(e) => setNewScope(e.target.value)}
                     className="w-full bg-surface-elevated border border-hairline rounded-lg px-3 py-2 text-ink-primary font-sans"
                   >
-                    <option value="all">All (API &amp; Dashboard)</option>
-                    <option value="api">API Only</option>
-                    <option value="dashboard">Dashboard Only</option>
+                    <option value="api">Agents &amp; API keys</option>
+                    <option value="dashboard">Dashboard &amp; workspace key</option>
+                    <option value="all">Both</option>
                   </select>
                 </div>
                 <div>
@@ -571,6 +581,13 @@ export default function NetworkPage() {
                   </select>
                 </div>
               </div>
+              {newScope !== "api" && (
+                <p className="text-ink-muted leading-relaxed">
+                  Only listed IPs will be able to open this dashboard. Most home and mobile
+                  connections change IP, which would lock you out. Use a fixed office or VPN
+                  address.
+                </p>
+              )}
             </div>
             <div className="flex justify-end gap-2 pt-2">
               <Button variant="outline" size="sm" onClick={() => setIsAddingIp(false)}>

@@ -273,6 +273,15 @@ Run from `backend/` directory (where `alembic.ini` lives).
 
 Lower `WORKSPACE_RATE_LIMIT_PER_MIN` for production; raise for testing. The limit is in-memory only — restart backend to reset.
 
+### "Access denied: client IP ... is not in the workspace allowlist"
+
+The dashboard refuses changes that would lock you out, but your IP can still change later. Connect from an allowed IP, or turn off the dashboard entries in the database:
+
+```sql
+UPDATE ip_allowlist_entries SET is_enabled = false
+WHERE workspace_id = '<workspace id>' AND scope IN ('all', 'dashboard');
+```
+
 ### "Tests pass individually but fail when run together"
 
 In-memory rate limiter state leaks between tests. Call `a2a_firewall.core.rate_limit.configure(workspace_max_per_min=10000, agent_max_per_min=10000)` in test setup, or run pytest with `-p no:cacheprovider` to avoid module cache issues.

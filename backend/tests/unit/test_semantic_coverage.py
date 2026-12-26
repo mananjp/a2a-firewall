@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import random
 import uuid
 from unittest.mock import AsyncMock, MagicMock
 
@@ -83,7 +84,8 @@ async def _decide(
             "task_id": str(uuid.uuid4()),
             "receiver_agent_id": str(uuid.uuid4()),
             "task_type": "research",
-            "payload": {"q": "summarise the report " + uuid.uuid4().hex},
+            # unique, so no cached verdict is used; letters only, so it never looks like a phone number
+            "payload": {"q": "summarise report " + "".join(random.choices("abcdefgh", k=24))},
         },
         MagicMock(id=uuid.uuid4(), description="d"),
         MagicMock(

@@ -2,6 +2,7 @@
 
 import { useState, useCallback } from "react";
 import { usePolling } from "@/hooks/use-polling";
+import { LoadError } from "@/components/ui/load-error";
 import { spend } from "@/lib/api";
 import type { WorkspaceSpendOverview, AgentSpendLimitItem, SpendLedgerItem } from "@/lib/types";
 import { Header } from "@/components/layout/header";
@@ -35,6 +36,7 @@ export default function SpendPage() {
   const {
     data: overview,
     loading: overviewLoading,
+    error: overviewError,
     refresh: refreshOverview,
   } = usePolling<WorkspaceSpendOverview>(
     useCallback((_signal) => spend.overview(), []),
@@ -44,6 +46,7 @@ export default function SpendPage() {
   const {
     data: agents,
     loading: agentsLoading,
+    error: agentsError,
     refresh: refreshAgents,
   } = usePolling<AgentSpendLimitItem[]>(
     useCallback((_signal) => spend.agents(), []),
@@ -53,6 +56,7 @@ export default function SpendPage() {
   const {
     data: ledgerData,
     loading: ledgerLoading,
+    error: ledgerError,
     refresh: refreshLedger,
   } = usePolling<{ workspace_id: string; count: number; transactions: SpendLedgerItem[] }>(
     useCallback((_signal) => spend.ledger({ limit: 50 }), []),
@@ -131,6 +135,8 @@ export default function SpendPage() {
           </div>
         }
       />
+
+      <LoadError error={overviewError ?? agentsError ?? ledgerError} />
 
       {/* Top Metrics Cards */}
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
