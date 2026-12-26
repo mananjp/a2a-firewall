@@ -150,7 +150,7 @@ npm publish --access public   # required for scoped packages on npm's free tier
 Add `.github/workflows/release.yml`, triggered on version tags (v*), that builds and publishes both packages so you never repeat the manual steps above for the next release.
 
 - For PyPI: set up Trusted Publishing instead of a stored token — go to your PyPI project settings -> Publishing, add GitHub Actions as a trusted publisher (owner: mananjp, repo: a2a-firewall, workflow filename, environment name). This removes the need to store a PyPI credential in GitHub Secrets at all.
-- For npm: generate an "Automation" token (npmjs.com -> Access Tokens) and store it as the NPM_TOKEN repo secret — npm doesn't yet support the same tokenless trusted-publishing flow as PyPI for all account types.
+- For npm: configure Trusted Publishing in the package settings on npmjs.com (repository `mananjp/a2a-firewall`, workflow `release.yml`). No token is needed.
 
 ---
 

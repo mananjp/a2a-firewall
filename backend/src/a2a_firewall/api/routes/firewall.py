@@ -36,6 +36,9 @@ class InspectRequest(BaseModel):
     metadata: dict[str, Any] | None = None
     nonce: str | None = None
     timestamp: float | int | str | None = None
+    # Ed25519 proof of sender identity, verified against the registered key.
+    sender_signature: str | None = None
+    message_hash: str | None = None
 
     @field_validator("review_callback_url")
     @classmethod

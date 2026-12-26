@@ -153,6 +153,7 @@ export interface BillingPlanInfo {
 }
 
 export interface BillingConfig {
+  demo_billing_enabled?: boolean;
   razorpay_key_id: string;
   currency: string;
   plans: Record<string, BillingPlanInfo>;

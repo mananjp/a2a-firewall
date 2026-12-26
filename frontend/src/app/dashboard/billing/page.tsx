@@ -643,6 +643,7 @@ function BillingPageContent() {
       </div>
 
       {/* Instant Demo Switcher Card */}
+      {config?.demo_billing_enabled && (
       <Card className="material-base p-5 border-dashed border-accent/40 bg-accent/5">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div>
@@ -671,6 +672,7 @@ function BillingPageContent() {
           </div>
         </div>
       </Card>
+      )}
     </div>
   );
 }

@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import re
 import uuid
 from datetime import UTC, datetime
 
-from fastapi import Depends, Header, HTTPException
+from fastapi import Depends, Header, HTTPException, Request
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -12,6 +13,29 @@ from a2a_firewall.core.jwt_auth import decode_access_token
 from a2a_firewall.core.security import generate_api_key, hash_api_key
 from a2a_firewall.db.database import execute_query_safe, get_db
 from a2a_firewall.db.models import Account, AccountWorkspace, Agent, APIKeyRecord, Workspace
+
+# Workspace-scoped routes an *agent* key may call. Everything else (policies,
+# permissions, review decisions, keys, spend, RBAC, token minting, ...) is
+# control plane: a compromised agent must not be able to rewrite its own rules.
+_AGENT_ROUTES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("POST", re.compile(r"/v1/dlp/(inspect|classify|tokenize|detokenize)")),
+    ("POST", re.compile(r"/v1/delegation/(attenuate|verify|check-capability)")),
+    ("GET", re.compile(r"/v1/evidence/[^/]+(/verify)?")),
+    ("GET", re.compile(r"/v1/taxii/.+")),
+)
+
+
+def _require_agent_route(request: Request | None) -> None:
+    """Reject agent keys on control-plane routes. Unknown route means deny."""
+    if request is not None:
+        path = request.url.path.rstrip("/")
+        for method, pattern in _AGENT_ROUTES:
+            if request.method == method and pattern.fullmatch(path):
+                return
+    raise HTTPException(
+        status_code=403,
+        detail="Agent keys cannot access workspace management endpoints; use a workspace key",
+    )
 
 
 async def get_current_agent(
@@ -107,6 +131,7 @@ async def get_current_workspace(
     x_workspace_key: str | None = Header(None, alias="X-Workspace-Key"),
     x_workspace_id: str | None = Header(None, alias="X-Workspace-Id"),
     db: AsyncSession = Depends(get_db),
+    request: Request = None,  # type: ignore[assignment]  # injected by FastAPI
 ) -> Workspace:
     """Resolve active workspace via Bearer API key, X-Workspace-Key, or JWT session token."""
     if not authorization.startswith("Bearer "):
@@ -294,6 +319,7 @@ async def get_current_workspace(
     if agent:
         if agent.status == "suspended":
             raise HTTPException(status_code=403, detail="Agent suspended")
+        _require_agent_route(request)
         ws_res = await db.execute(select(Workspace).where(Workspace.id == agent.workspace_id))
         ws = ws_res.scalar_one_or_none()
         if ws:
@@ -451,6 +477,7 @@ async def get_current_workspace_flexible(
     authorization: str = Header(...),
     x_workspace_id: str | None = Header(None, alias="X-Workspace-Id"),
     db: AsyncSession = Depends(get_db),
+    request: Request = None,  # type: ignore[assignment]  # injected by FastAPI
 ) -> Workspace:
     """Accept workspace key, APIKeyRecord, agent key, or JWT session token, returning the Workspace."""
     if not authorization.startswith("Bearer "):
@@ -555,6 +582,7 @@ async def get_current_workspace_flexible(
     if agent:
         if agent.status == "suspended":
             raise HTTPException(status_code=403, detail="Agent suspended")
+        _require_agent_route(request)
         ws_res = await db.execute(select(Workspace).where(Workspace.id == agent.workspace_id))
         ws = ws_res.scalar_one_or_none()
         if ws:

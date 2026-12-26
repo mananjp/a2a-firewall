@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import os
 import socket
+import uuid
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from importlib.metadata import version as _pkg_version
@@ -54,7 +55,7 @@ from a2a_firewall.api.routes import (
 from a2a_firewall.core.config import settings
 from a2a_firewall.core.jwt_auth import decode_access_token
 from a2a_firewall.core.network_security import check_ip_allowlist, extract_client_ip
-from a2a_firewall.core.rate_limit import check_workspace
+from a2a_firewall.core.rate_limit import check_workspace, check_workspace_async, get_backend
 from a2a_firewall.core.rate_limit import configure as configure_rate_limit
 from a2a_firewall.core.security import hash_api_key
 from a2a_firewall.core.sentry import setup_sentry
@@ -88,10 +89,20 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         logger.critical(msg)
         raise RuntimeError(msg)
 
+    if is_production and settings.ENABLE_DEMO_BILLING and not is_testing:
+        msg = "FATAL: ENABLE_DEMO_BILLING is enabled in production; paid tiers would be free."
+        logger.critical(msg)
+        raise RuntimeError(msg)
+
     insecure_defaults = []
-    if settings.SECRET_KEY in ("test-secret-key", "change-me", "secret", ""):
+    # "change-this..." are the public placeholders shipped in .env.example
+    if settings.SECRET_KEY in ("test-secret-key", "secret", "") or settings.SECRET_KEY.startswith(
+        "change-"
+    ):
         insecure_defaults.append("SECRET_KEY")
-    if settings.API_KEY_SALT in ("test-salt", "change-this-salt-too", "salt", ""):
+    if settings.API_KEY_SALT in ("test-salt", "salt", "") or settings.API_KEY_SALT.startswith(
+        "change-"
+    ):
         insecure_defaults.append("API_KEY_SALT")
 
     if insecure_defaults:
@@ -129,6 +140,62 @@ if settings.RATE_LIMIT_ENABLED:
     logger.info("Rate limiter: backend=%s", settings.RATE_LIMIT_BACKEND)
 
 
+async def _ip_allowlist_denial(
+    request: Request, client_ip: str, bearer_ws_id: Any
+) -> JSONResponse | None:
+    """Return a 403 if any workspace this request can act on excludes the client IP.
+
+    A workspace can be selected by API key, session token or header, so all of
+    them are checked: covering only the bearer key would leave a way around.
+    """
+    headers = request.headers
+    candidates: set[uuid.UUID] = set()
+    session_payload = decode_access_token(
+        headers.get("x-session-token", "").removeprefix("Bearer ").strip()
+    )
+    for raw in (
+        bearer_ws_id,
+        headers.get("x-workspace-id"),
+        (session_payload or {}).get("workspace_id"),
+    ):
+        try:
+            if raw:
+                candidates.add(uuid.UUID(str(raw)))
+        except ValueError:
+            continue  # malformed ids are rejected by the auth dependency
+    ws_key = headers.get("x-workspace-key", "").strip()
+    if not candidates and not ws_key:
+        return None
+
+    scope = "dashboard" if "dashboard" in request.url.path else "api"
+    try:
+        async with AsyncSessionLocal() as session:
+            if ws_key:
+                res = await session.execute(
+                    select(Workspace.id).where(Workspace.api_key_hash == hash_api_key(ws_key))
+                )
+                key_ws = res.scalar_one_or_none()
+                if key_ws:
+                    candidates.add(key_ws)
+            for ws_id in candidates:
+                check = await check_ip_allowlist(client_ip, ws_id, scope, session)
+                if check.get("enforced") and not check.get("allowed"):
+                    return JSONResponse(
+                        status_code=403,
+                        content={
+                            "error": {
+                                "code": "IP_FORBIDDEN",
+                                "message": f"Access denied: client IP {client_ip} is not in the workspace allowlist",
+                                "client_ip": client_ip,
+                            },
+                        },
+                    )
+    except Exception as exc:
+        # The route needs the same database, so it will fail on its own.
+        logger.warning("Database error during IP allowlist check: %s", exc)
+    return None
+
+
 @app.middleware("http")
 async def security_and_rate_limit_middleware(request: Request, call_next: Any) -> Any:
     """Per-workspace API rate limit & IP allowlist enforcement. Skipped on /health and /docs."""
@@ -156,13 +223,9 @@ async def security_and_rate_limit_middleware(request: Request, call_next: Any) -
     if auth_header.startswith("Bearer "):
         raw_key = auth_header.removeprefix("Bearer ").strip()
 
-        # Fast-path 1: dummy test/mock tokens
-        if (
-            raw_key.startswith("test_")
-            or raw_key.startswith("mock_")
-            or raw_key.startswith("ws_")
-            or raw_key in ("test_token", "mock_token", "ws_key")
-        ):
+        # Fast-path 1: dummy tokens, in the test suite only. Real workspace keys
+        # start with "ws_", so this must never apply to live traffic.
+        if os.environ.get("TESTING") == "1" and raw_key.startswith(("test_", "mock_")):
             key = f"test:{raw_key}"
         # Fast-path 2: JWT session tokens (header.payload.signature)
         elif raw_key.count(".") == 2:
@@ -207,29 +270,28 @@ async def security_and_rate_limit_middleware(request: Request, call_next: Any) -
                                 key = f"ws:{ag_row.workspace_id}"
                                 ws_id = ag_row.workspace_id
 
-                    # Enforce IP Allowlist if workspace resolved and not public endpoint
-                    if ws_id and not is_public_endpoint:
-                        scope = "dashboard" if "dashboard" in path else "api"
-                        ip_check = await check_ip_allowlist(client_ip, ws_id, scope, session)
-                        if ip_check.get("enforced") and not ip_check.get("allowed"):
-                            return JSONResponse(
-                                status_code=403,
-                                content={
-                                    "error": {
-                                        "code": "IP_FORBIDDEN",
-                                        "message": f"Access denied: client IP {client_ip} is not in the workspace allowlist",
-                                        "client_ip": client_ip,
-                                    },
-                                },
-                            )
             except Exception as exc:
                 logger.warning(
                     "Database error during auth rate-limit/allowlist resolution: %s", exc
                 )
                 key = f"ip:{client_ip}"
 
+    if not is_public_endpoint:
+        denied = await _ip_allowlist_denial(request, client_ip, ws_id)
+        if denied is not None:
+            return denied
+
     if settings.RATE_LIMIT_ENABLED:
-        allowed, count = check_workspace(key if key is not None else "anon")
+        limit_key = key if key is not None else "anon"
+        if get_backend() == "postgres":
+            try:
+                async with AsyncSessionLocal() as session:
+                    allowed, count = await check_workspace_async(limit_key, session)
+            except Exception as exc:
+                logger.warning("Shared rate limiter unavailable, using local one: %s", exc)
+                allowed, count = check_workspace(limit_key)
+        else:
+            allowed, count = check_workspace(limit_key)
         if not allowed:
             return JSONResponse(
                 status_code=429,

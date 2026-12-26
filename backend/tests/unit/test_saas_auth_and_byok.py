@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 
 from a2a_firewall.api.routes.auth import _ensure_account_and_link
 from a2a_firewall.core.byok_crypto import encrypt_api_key
+from a2a_firewall.core.config import settings
 from a2a_firewall.core.jwt_auth import create_access_token, decode_access_token
 from a2a_firewall.core.provider_adapters import ProviderAdapter, ProviderCallResult, ProviderConfig
 from a2a_firewall.db.database import get_db
@@ -257,7 +258,7 @@ def test_llm_settings_crud():
         mock_res.scalar_one_or_none.return_value = None
         mock_db.execute.return_value = mock_res
 
-        resp = client.get("/v1/settings/llm", headers={"Authorization": "Bearer ws_key"})
+        resp = client.get("/v1/settings/llm", headers={"Authorization": "Bearer test_ws_key"})
         assert resp.status_code == 200
         data = resp.json()
         assert data["provider"] == "groq"
@@ -276,7 +277,7 @@ def test_llm_settings_crud():
 
         resp = client.post(
             "/v1/settings/llm",
-            headers={"Authorization": "Bearer ws_key"},
+            headers={"Authorization": "Bearer test_ws_key"},
             json={
                 "provider": "openai",
                 "model": "gpt-4o-mini",
@@ -290,14 +291,14 @@ def test_llm_settings_crud():
         assert data["provider"] == "openai"
 
         # 3. GET settings returns masked key
-        resp = client.get("/v1/settings/llm", headers={"Authorization": "Bearer ws_key"})
+        resp = client.get("/v1/settings/llm", headers={"Authorization": "Bearer test_ws_key"})
         assert resp.status_code == 200
         data = resp.json()
         assert data["has_api_key"] is True
         assert "••••••••" in data["masked_api_key"]
 
         # 4. DELETE settings
-        resp = client.delete("/v1/settings/llm", headers={"Authorization": "Bearer ws_key"})
+        resp = client.delete("/v1/settings/llm", headers={"Authorization": "Bearer test_ws_key"})
         assert resp.status_code == 200
         assert resp.json()["status"] == "removed"
 
@@ -326,7 +327,7 @@ def test_api_keys_crud():
         # 1. POST create new API key
         resp = client.post(
             "/v1/api-keys",
-            headers={"Authorization": "Bearer ws_key"},
+            headers={"Authorization": "Bearer test_ws_key"},
             json={"name": "Test Key", "expires_in_days": 30},
         )
         assert resp.status_code == 200
@@ -351,7 +352,7 @@ def test_api_keys_crud():
         mock_res.scalars.return_value = mock_scalars
         mock_db.execute.return_value = mock_res
 
-        resp = client.get("/v1/api-keys", headers={"Authorization": "Bearer ws_key"})
+        resp = client.get("/v1/api-keys", headers={"Authorization": "Bearer test_ws_key"})
         assert resp.status_code == 200
         keys_list = resp.json()
         assert len(keys_list) == 1
@@ -364,7 +365,7 @@ def test_api_keys_crud():
         mock_db.execute.return_value = mock_res
 
         resp = client.delete(
-            f"/v1/api-keys/{key_record.id}", headers={"Authorization": "Bearer ws_key"}
+            f"/v1/api-keys/{key_record.id}", headers={"Authorization": "Bearer test_ws_key"}
         )
         assert resp.status_code == 200
         assert resp.json()["status"] == "revoked"
@@ -424,7 +425,80 @@ def test_billing_config_endpoint():
     assert data["plans"]["team_monthly"]["amount"] == 4999
 
 
-def test_billing_demo_upgrade_endpoint():
+def _post_billing(path, body, *, sub=None, tier="free"):
+    """POST to a billing route as a free account whose checkout row is ``sub``."""
+    from a2a_firewall.api.deps import get_current_account
+
+    account = MagicMock(id=uuid.uuid4(), email="user@example.com", tier=tier)
+    db = AsyncMock()
+    db.add = MagicMock()
+    found = MagicMock()
+    found.scalar_one_or_none.return_value = sub
+    db.execute.return_value = found
+    app.dependency_overrides[get_db] = lambda: db
+    app.dependency_overrides[get_current_account] = lambda: account
+    try:
+        resp = client.post(path, headers={"Authorization": "Bearer test_token"}, json=body)
+    finally:
+        app.dependency_overrides.clear()
+    return resp, account
+
+
+def test_demo_upgrade_disabled_by_default():
+    resp, account = _post_billing("/v1/billing/demo-upgrade", {"tier": "enterprise"})
+    assert resp.status_code == 404
+    assert account.tier == "free"
+
+
+def test_demo_upgrade_never_active_with_live_razorpay_keys(monkeypatch):
+    monkeypatch.setattr(settings, "ENABLE_DEMO_BILLING", True)
+    monkeypatch.setattr(settings, "RAZORPAY_KEY_SECRET", "live")
+    resp, account = _post_billing("/v1/billing/demo-upgrade", {"tier": "enterprise"})
+    assert resp.status_code == 404
+    assert account.tier == "free"
+
+
+@pytest.mark.parametrize(
+    ("ids", "sub_status", "expected"),
+    [
+        ({}, None, 404),  # no checkout at all
+        ({"razorpay_subscription_id": "sub_demo_x"}, "created", 400),  # demo id, no signature
+        ({"razorpay_order_id": "order_1"}, None, 404),  # someone else's checkout
+        ({"razorpay_order_id": "order_1"}, "created", 400),  # forged signature
+        ({"razorpay_order_id": "order_1"}, "cancelled", 409),  # replay after cancelling
+    ],
+)
+def test_verify_rejects_unpaid_upgrades(monkeypatch, ids, sub_status, expected):
+    monkeypatch.setattr(settings, "RAZORPAY_KEY_SECRET", "live")
+    sub = MagicMock(tier="pro", status=sub_status) if sub_status else None
+    body = {"razorpay_payment_id": "p", "razorpay_signature": "x", "tier": "enterprise", **ids}
+    resp, account = _post_billing("/v1/billing/verify", body, sub=sub)
+    assert resp.status_code == expected
+    assert account.tier == "free"
+
+
+def test_verify_grants_the_tier_that_was_paid_for(monkeypatch):
+    import hashlib
+    import hmac
+
+    monkeypatch.setattr(settings, "RAZORPAY_KEY_SECRET", "live")
+    signature = hmac.new(b"live", b"order_1|pay_1", hashlib.sha256).hexdigest()
+    body = {
+        "razorpay_order_id": "order_1",
+        "razorpay_payment_id": "pay_1",
+        "razorpay_signature": signature,
+        "tier": "enterprise",  # paid for pro, asks for enterprise
+    }
+    resp, account = _post_billing(
+        "/v1/billing/verify", body, sub=MagicMock(tier="pro", status="created")
+    )
+    assert resp.status_code == 200
+    assert account.tier == "pro"
+
+
+def test_billing_demo_upgrade_endpoint(monkeypatch):
+    monkeypatch.setattr(settings, "ENABLE_DEMO_BILLING", True)
+    monkeypatch.setattr(settings, "RAZORPAY_KEY_SECRET", "")
     mock_db = AsyncMock()
     mock_db.add = MagicMock()
     mock_account = MagicMock(id=uuid.uuid4(), email="demo@example.com", tier="free")
@@ -483,7 +557,9 @@ async def test_get_current_workspace_with_jwt_token():
     assert resolved_ws.admin_email == "admin@a2afirewall.dev"
 
 
-def test_billing_subscribe_simulation_fallback():
+def test_billing_subscribe_simulation_fallback(monkeypatch):
+    monkeypatch.setattr(settings, "ENABLE_DEMO_BILLING", True)
+    monkeypatch.setattr(settings, "RAZORPAY_KEY_SECRET", "")
     mock_db = AsyncMock()
     mock_db.add = MagicMock()
     mock_account = MagicMock(
@@ -526,7 +602,9 @@ def test_billing_subscribe_simulation_fallback():
         app.dependency_overrides.clear()
 
 
-def test_billing_verify_order_payment():
+def test_billing_verify_order_payment(monkeypatch):
+    monkeypatch.setattr(settings, "ENABLE_DEMO_BILLING", True)
+    monkeypatch.setattr(settings, "RAZORPAY_KEY_SECRET", "")
     mock_db = AsyncMock()
     mock_db.add = MagicMock()
     mock_account = MagicMock(id=uuid.uuid4(), email="tester@example.com", tier="free")

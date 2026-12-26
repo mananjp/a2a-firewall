@@ -65,6 +65,9 @@ class Settings(BaseSettings):
     GROQ_TIMEOUT_SECONDS: float = 2.0
     GROQ_CACHE_TTL_SECONDS: int = 3600
     GROQ_CACHE_ENABLED: bool = True
+    # Payload characters shown to the semantic layer. Anything longer is reported
+    # as partially inspected instead of being silently ignored.
+    LLM_MAX_PAYLOAD_CHARS: int = 12000
     SECRET_KEY: str = "test-secret-key"
     API_KEY_SALT: str = "test-salt"
     DEBUG: bool = False
@@ -121,6 +124,8 @@ class Settings(BaseSettings):
 
     # Demo personas (admin@a2afirewall.dev, auditor@, etc.)
     ENABLE_DEMO_PERSONAS: bool = False
+    # Lets any signed-in user switch tier without paying. Local demos only.
+    ENABLE_DEMO_BILLING: bool = False
 
     # Review callback / webhook SSRF protection
     REVIEW_CALLBACK_ALLOWLIST: str = ""  # Comma-separated allowed domain suffixes/hostnames, e.g. "n8n.example.com,hooks.slack.com"
