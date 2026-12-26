@@ -2,6 +2,7 @@
 
 import { useState, useCallback } from "react";
 import { usePolling } from "@/hooks/use-polling";
+import { LoadError } from "@/components/ui/load-error";
 import { scim } from "@/lib/api";
 import type { SCIMTokenItem } from "@/lib/types";
 import { Header } from "@/components/layout/header";
@@ -36,6 +37,7 @@ export default function ScimPage() {
   const {
     data: tokens,
     loading: tokensLoading,
+    error: tokensError,
     refresh: refreshTokens,
   } = usePolling<SCIMTokenItem[]>(
     useCallback((_signal) => scim.tokens(), []),
@@ -87,6 +89,8 @@ export default function ScimPage() {
           </Button>
         }
       />
+
+      <LoadError error={tokensError} />
 
       {/* Connection Info Banner */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">

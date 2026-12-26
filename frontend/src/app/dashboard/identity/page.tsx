@@ -1,8 +1,9 @@
 "use client";
 
 import { useState, useCallback, useEffect } from "react";
-import { identity, delegation, agents } from "@/lib/api";
+import { identity, delegation, agents, ApiError } from "@/lib/api";
 import { usePolling } from "@/hooks/use-polling";
+import { LoadError } from "@/components/ui/load-error";
 import type { Agent, AgentIdentity, DelegationToken } from "@/lib/types";
 import { PageHeader } from "@/components/layout/page-header";
 import { Card } from "@/components/ui/card";
@@ -42,7 +43,7 @@ export default function IdentityPage() {
 }
 
 function WorkspaceIdentityCard() {
-  const { data, loading } = usePolling<{ workspace_id: string; root_public_key: string }>(
+  const { data, loading, error } = usePolling<{ workspace_id: string; root_public_key: string }>(
     useCallback((_signal) => identity.workspaceIdentity(), []),
     30000
   );
@@ -62,6 +63,8 @@ function WorkspaceIdentityCard() {
         </div>
       </div>
 
+      {/* 404 only means the root identity has not been created yet */}
+      <LoadError error={error instanceof ApiError && error.status === 404 ? null : error} />
       {loading && !data && <CardSkeleton lines={2} hasHeader={false} />}
       {data && (
         <div className="space-y-3">

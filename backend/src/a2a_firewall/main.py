@@ -141,33 +141,39 @@ if settings.RATE_LIMIT_ENABLED:
 
 
 async def _ip_allowlist_denial(
-    request: Request, client_ip: str, bearer_ws_id: Any
+    request: Request, client_ip: str, bearer_ws_id: Any, bearer_scope: str
 ) -> JSONResponse | None:
     """Return a 403 if any workspace this request can act on excludes the client IP.
 
     A workspace can be selected by API key, session token or header, so all of
     them are checked: covering only the bearer key would leave a way around.
+
+    The credential decides which entries apply. Agent and API keys are "api".
+    Signed-in people and the workspace key, which the dashboard uses, are
+    "dashboard", so an allowlist meant for agents cannot lock out the admin.
     """
     headers = request.headers
-    candidates: set[uuid.UUID] = set()
+    candidates: set[tuple[uuid.UUID, str]] = set()
     session_payload = decode_access_token(
         headers.get("x-session-token", "").removeprefix("Bearer ").strip()
     )
-    for raw in (
-        bearer_ws_id,
-        headers.get("x-workspace-id"),
-        (session_payload or {}).get("workspace_id"),
+    bearer_is_session = headers.get("authorization", "").count(".") == 2
+    # X-Workspace-Id only selects a workspace when a session token is present
+    header_ws_id = headers.get("x-workspace-id") if session_payload or bearer_is_session else None
+    for raw, scope in (
+        (bearer_ws_id, bearer_scope),
+        (header_ws_id, "dashboard"),
+        ((session_payload or {}).get("workspace_id"), "dashboard"),
     ):
         try:
             if raw:
-                candidates.add(uuid.UUID(str(raw)))
+                candidates.add((uuid.UUID(str(raw)), scope))
         except ValueError:
             continue  # malformed ids are rejected by the auth dependency
     ws_key = headers.get("x-workspace-key", "").strip()
     if not candidates and not ws_key:
         return None
 
-    scope = "dashboard" if "dashboard" in request.url.path else "api"
     try:
         async with AsyncSessionLocal() as session:
             if ws_key:
@@ -176,8 +182,8 @@ async def _ip_allowlist_denial(
                 )
                 key_ws = res.scalar_one_or_none()
                 if key_ws:
-                    candidates.add(key_ws)
-            for ws_id in candidates:
+                    candidates.add((key_ws, "dashboard"))
+            for ws_id, scope in candidates:
                 check = await check_ip_allowlist(client_ip, ws_id, scope, session)
                 if check.get("enforced") and not check.get("allowed"):
                     return JSONResponse(
@@ -219,6 +225,7 @@ async def security_and_rate_limit_middleware(request: Request, call_next: Any) -
     auth_header = request.headers.get("authorization", "")
     key: str | None = f"ip:{client_ip}"
     ws_id = None
+    scope = "api"
 
     if auth_header.startswith("Bearer "):
         raw_key = auth_header.removeprefix("Bearer ").strip()
@@ -236,6 +243,7 @@ async def security_and_rate_limit_middleware(request: Request, call_next: Any) -
                 if token_ws:
                     key = f"ws:{token_ws}"
                     ws_id = token_ws
+                    scope = "dashboard"
                 elif token_sub:
                     key = f"user:{token_sub}"
         else:
@@ -250,6 +258,7 @@ async def security_and_rate_limit_middleware(request: Request, call_next: Any) -
                     if ws_row is not None:
                         key = f"ws:{ws_row.id}"
                         ws_id = ws_row.id
+                        scope = "dashboard"
                     else:
                         ak = await session.execute(
                             select(APIKeyRecord).where(
@@ -277,7 +286,7 @@ async def security_and_rate_limit_middleware(request: Request, call_next: Any) -
                 key = f"ip:{client_ip}"
 
     if not is_public_endpoint:
-        denied = await _ip_allowlist_denial(request, client_ip, ws_id)
+        denied = await _ip_allowlist_denial(request, client_ip, ws_id, scope)
         if denied is not None:
             return denied
 

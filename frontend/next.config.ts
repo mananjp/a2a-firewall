@@ -10,6 +10,10 @@ const nextConfig: NextConfig = {
         destination: `${apiBase}/v1/:path*`,
       },
       {
+        source: "/scim/v2/:path*",
+        destination: `${apiBase}/scim/v2/:path*`,
+      },
+      {
         source: "/health",
         destination: `${apiBase}/health`,
       },

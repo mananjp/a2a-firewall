@@ -140,7 +140,8 @@ async function request<T>(
   });
   if (!res.ok) {
     const errBody = await res.text();
-    let message = errBody || res.statusText;
+    const isHtml = res.headers.get("Content-Type")?.includes("text/html");
+    let message = (!isHtml && errBody) || res.statusText || `Request failed (${res.status})`;
     try {
       const parsed = JSON.parse(errBody);
       if (parsed.detail) {
@@ -149,6 +150,8 @@ async function request<T>(
           : Array.isArray(parsed.detail)
             ? parsed.detail.map((d: { msg?: string; loc?: string[] }) => d.msg ?? JSON.stringify(d)).join("; ")
             : JSON.stringify(parsed.detail);
+      } else if (typeof parsed.error?.message === "string") {
+        message = parsed.error.message;
       }
     } catch {
       // not JSON, use raw text

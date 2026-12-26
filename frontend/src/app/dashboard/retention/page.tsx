@@ -2,6 +2,7 @@
 
 import { useState, useCallback } from "react";
 import { usePolling } from "@/hooks/use-polling";
+import { LoadError } from "@/components/ui/load-error";
 import { retention } from "@/lib/api";
 import type { DataRetentionPolicyItem, RetentionCandidates } from "@/lib/types";
 import { Header } from "@/components/layout/header";
@@ -39,6 +40,7 @@ export default function RetentionPage() {
   const {
     data: policyData,
     loading: policyLoading,
+    error: policyError,
     refresh: refreshPolicy,
   } = usePolling<{
     workspace_id: string;
@@ -60,7 +62,7 @@ export default function RetentionPage() {
     10000
   );
 
-  const { data: statsData, refresh: refreshStats } = usePolling<{
+  const { data: statsData, error: statsError, refresh: refreshStats } = usePolling<{
     workspace_id: string;
     total_records: number;
     table_counts: Record<string, number>;
@@ -137,6 +139,8 @@ export default function RetentionPage() {
           </div>
         }
       />
+
+      <LoadError error={policyError ?? statsError} />
 
       {/* Overview Cards */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">

@@ -3,6 +3,7 @@
 import { useState, useCallback } from "react";
 import { telemetry } from "@/lib/api";
 import { usePolling } from "@/hooks/use-polling";
+import { LoadError } from "@/components/ui/load-error";
 import type { TelemetryEvent, TelemetrySummary } from "@/lib/types";
 import { PageHeader } from "@/components/layout/page-header";
 import { Card } from "@/components/ui/card";
@@ -32,7 +33,7 @@ export default function TelemetryPage() {
   const [limit, setLimit] = useState(50);
   const [expandedEventId, setExpandedEventId] = useState<string | null>(null);
 
-  const { data: events, loading } = usePolling<TelemetryEvent[]>(
+  const { data: events, loading, error: eventsError } = usePolling<TelemetryEvent[]>(
     useCallback(
       (_signal) =>
         telemetry.events({
@@ -45,7 +46,7 @@ export default function TelemetryPage() {
     4000
   );
 
-  const { data: summary } = usePolling<TelemetrySummary>(
+  const { data: summary, error: summaryError } = usePolling<TelemetrySummary>(
     useCallback((_signal) => telemetry.summary(), []),
     8000
   );
@@ -58,6 +59,8 @@ export default function TelemetryPage() {
         description="Full structured telemetry emitted from multi-agent hops — correlated with open telemetry tracing and fraud engines."
         trailing={loading && events ? <Loader2 size={16} className="text-accent animate-spin" /> : undefined}
       />
+
+      <LoadError error={eventsError ?? summaryError} />
 
       {/* Summary KPI Cards */}
       {summary ? (
@@ -78,7 +81,7 @@ export default function TelemetryPage() {
           />
         </div>
       ) : (
-        <StatsGridSkeleton count={4} />
+        !summaryError && <StatsGridSkeleton count={4} />
       )}
 
       {/* Filter Toolbar */}

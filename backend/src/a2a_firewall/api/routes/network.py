@@ -5,8 +5,8 @@ from __future__ import annotations
 import contextlib
 import ipaddress
 import uuid
-from datetime import datetime
-from typing import Any
+from datetime import UTC, datetime
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
@@ -25,6 +25,25 @@ from a2a_firewall.db.models import Agent, IpAllowlistEntry, NetworkAccessRule, W
 
 router = APIRouter()
 
+AllowlistScope = Literal["all", "dashboard", "api"]
+
+
+async def _refuse_self_lockout(request: Request, workspace_id: uuid.UUID, db: AsyncSession) -> None:
+    """Reject a pending allowlist change that would shut out the person making it.
+
+    Call after flushing the change and before committing it.
+    """
+    client_ip = extract_client_ip(request)
+    check = await check_ip_allowlist(client_ip, workspace_id, "dashboard", db)
+    if check["enforced"] and not check["allowed"]:
+        await db.rollback()
+        raise HTTPException(
+            409,
+            f"This change would lock you out of the dashboard, because your IP {client_ip} "
+            "would not be on the allowlist. Allow your own IP first, or use the 'api' scope "
+            "to restrict only agents and API keys.",
+        )
+
 
 class IpAllowlistCreate(BaseModel):
     cidr_or_ip: str = Field(
@@ -32,13 +51,16 @@ class IpAllowlistCreate(BaseModel):
         description="IPv4 or IPv6 single address or CIDR range (e.g. 192.168.1.100 or 10.0.0.0/16)",
     )
     label: str = Field(..., description="Human-readable description (e.g. Corporate VPN)")
-    scope: str = Field("all", description="all, dashboard, or api")
+    scope: AllowlistScope = Field(
+        "all",
+        description="api (agent and API keys), dashboard (signed-in users and the workspace key), or all",
+    )
     expires_at: datetime | None = None
 
 
 class IpAllowlistUpdate(BaseModel):
     label: str | None = None
-    scope: str | None = None
+    scope: AllowlistScope | None = None
     is_enabled: bool | None = None
     expires_at: datetime | None = None
 
@@ -86,7 +108,7 @@ async def list_ip_allowlist(
     )
     res = await db.execute(stmt)
     entries = res.scalars().all()
-    now = datetime.utcnow()
+    now = datetime.now(UTC)  # expires_at is timezone-aware
 
     return [
         {
@@ -107,6 +129,7 @@ async def list_ip_allowlist(
 @router.post("/ip-allowlist")
 async def add_ip_allowlist_entry(
     body: IpAllowlistCreate,
+    request: Request,
     ws: Workspace = Depends(get_current_workspace),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
@@ -130,6 +153,8 @@ async def add_ip_allowlist_entry(
         created_by=ws.admin_email,
     )
     db.add(entry)
+    await db.flush()
+    await _refuse_self_lockout(request, ws.id, db)
     await db.commit()
     await db.refresh(entry)
 
@@ -158,6 +183,7 @@ async def add_ip_allowlist_entry(
 async def update_ip_allowlist_entry(
     entry_id: str,
     body: IpAllowlistUpdate,
+    request: Request,
     ws: Workspace = Depends(get_current_workspace),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
@@ -185,6 +211,8 @@ async def update_ip_allowlist_entry(
     if body.expires_at is not None:
         entry.expires_at = body.expires_at
 
+    await db.flush()
+    await _refuse_self_lockout(request, ws.id, db)
     await db.commit()
     await db.refresh(entry)
 
@@ -211,6 +239,7 @@ async def update_ip_allowlist_entry(
 @router.delete("/ip-allowlist/{entry_id}")
 async def delete_ip_allowlist_entry(
     entry_id: str,
+    request: Request,
     ws: Workspace = Depends(get_current_workspace),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
@@ -231,6 +260,8 @@ async def delete_ip_allowlist_entry(
 
     label = entry.label
     await db.delete(entry)
+    await db.flush()
+    await _refuse_self_lockout(request, ws.id, db)
     await db.commit()
 
     await log_audit_event(

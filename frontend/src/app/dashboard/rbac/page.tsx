@@ -2,6 +2,7 @@
 
 import { useState, useCallback } from "react";
 import { usePolling } from "@/hooks/use-polling";
+import { LoadError } from "@/components/ui/load-error";
 import { rbac } from "@/lib/api";
 import type { WorkspaceMemberItem, CustomRoleItem } from "@/lib/types";
 import { Header } from "@/components/layout/header";
@@ -40,6 +41,7 @@ export default function RbacPage() {
   const {
     data: members,
     loading: membersLoading,
+    error: membersError,
     refresh: refreshMembers,
   } = usePolling<WorkspaceMemberItem[]>(
     useCallback((_signal) => rbac.members(), []),
@@ -49,6 +51,7 @@ export default function RbacPage() {
   const {
     data: rolesData,
     loading: rolesLoading,
+    error: rolesError,
     refresh: refreshRoles,
   } = usePolling<{
     standard_roles: Record<string, { name: string; description: string; permissions: string[] }>;
@@ -58,7 +61,7 @@ export default function RbacPage() {
     10000
   );
 
-  const { data: permData } = usePolling<{
+  const { data: permData, error: permError } = usePolling<{
     permissions: Record<string, string>;
     standard_roles: Record<string, { name: string; description: string; permissions: string[] }>;
   }>(
@@ -177,6 +180,8 @@ export default function RbacPage() {
           </div>
         }
       />
+
+      <LoadError error={membersError ?? rolesError ?? permError} />
 
       {/* Team Members List */}
       <Card className="material-base">
