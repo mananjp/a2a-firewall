@@ -36,6 +36,11 @@ def _is_local_subscription_id(sub_id: str | None) -> bool:
         return False
 
 
+def _demo_billing_enabled() -> bool:
+    """Free tier switching: opt-in, and never alongside live payment credentials."""
+    return settings.ENABLE_DEMO_BILLING and not settings.RAZORPAY_KEY_SECRET
+
+
 class SubscribeRequest(BaseModel):
     plan_id: str | None = None
     tier: str = "pro"  # pro | team
@@ -144,6 +149,7 @@ async def get_billing_config() -> dict[str, Any]:
     return {
         "razorpay_key_id": settings.RAZORPAY_KEY_ID,
         "currency": "INR",
+        "demo_billing_enabled": _demo_billing_enabled(),
         "plans": {
             "pro_monthly": {
                 "id": "pro",
@@ -306,7 +312,12 @@ async def create_subscription(
         except Exception as e_order:
             logger.error(f"Razorpay live checkout failed: {e_order}. Falling back to demo mode.")
 
-    # 4. If credentials missing or live API calls failed, use simulated demo mode
+    if not _demo_billing_enabled():
+        raise HTTPException(
+            status_code=503, detail="Payments are temporarily unavailable. Please try again."
+        )
+
+    # 4. Simulated checkout, only when demo billing is explicitly enabled
     # IMPORTANT: Do NOT return razorpay_key_id so frontend does not open broken Razorpay modal
     demo_sub_id = f"sub_demo_{uuid.uuid4().hex[:12]}"
     new_sub = BillingSubscription(
@@ -340,8 +351,21 @@ async def verify_subscription(
     verified = False
     sub_key = body.razorpay_order_id or body.razorpay_subscription_id or ""
 
-    if not settings.RAZORPAY_KEY_SECRET:
-        verified = True  # Mock mode
+    # The subscription row created by /subscribe is the only source of truth for
+    # who is paying and for which tier. Never trust the client-supplied tier.
+    stmt = select(BillingSubscription).where(
+        BillingSubscription.razorpay_subscription_id == sub_key,
+        BillingSubscription.account_id == current_account.id,
+    )
+    result = await db.execute(stmt)
+    sub = result.scalar_one_or_none()
+    if not sub_key or sub is None:
+        raise HTTPException(status_code=404, detail="No matching checkout for this account.")
+    if sub.status not in ("created", "authenticated", "active"):
+        raise HTTPException(status_code=409, detail=f"Subscription is {sub.status}.")
+
+    if _demo_billing_enabled():
+        verified = True
     elif body.razorpay_order_id:
         verified = razorpay_client.verify_order_payment_signature(
             body.razorpay_order_id,
@@ -349,33 +373,17 @@ async def verify_subscription(
             body.razorpay_signature,
         )
     elif body.razorpay_subscription_id:
-        if body.razorpay_subscription_id.startswith("sub_demo_"):
-            verified = True
-        else:
-            verified = razorpay_client.verify_subscription_payment_signature(
-                body.razorpay_payment_id,
-                body.razorpay_subscription_id,
-                body.razorpay_signature,
-            )
-    else:
-        verified = True
+        verified = razorpay_client.verify_subscription_payment_signature(
+            body.razorpay_payment_id,
+            body.razorpay_subscription_id,
+            body.razorpay_signature,
+        )
 
     if not verified:
         raise HTTPException(status_code=400, detail="Invalid Razorpay payment signature.")
 
-    # Find subscription record
-    stmt = select(BillingSubscription).where(
-        BillingSubscription.razorpay_subscription_id == sub_key
-    )
-    result = await db.execute(stmt)
-    sub = result.scalar_one_or_none()
-
-    resolved_tier: str = body.tier or (sub.tier if sub else "pro") or "pro"
-
-    if sub:
-        sub.status = "active"
-        sub.tier = resolved_tier
-
+    resolved_tier: str = sub.tier or "pro"
+    sub.status = "active"
     current_account.tier = resolved_tier
     await db.commit()
 
@@ -392,6 +400,8 @@ async def demo_upgrade(
     current_account: Account = Depends(get_current_account),
 ) -> Any:
     """Instantly update tier in demo/test mode to preview all capabilities."""
+    if not _demo_billing_enabled():
+        raise HTTPException(status_code=404, detail="Not found")
     if body.tier not in ("free", "pro", "team", "enterprise"):
         raise HTTPException(status_code=400, detail="Invalid tier.")
 

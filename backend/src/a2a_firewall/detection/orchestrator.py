@@ -20,7 +20,7 @@ from a2a_firewall.core.quota_manager import (
     get_workspace_tier,
     record_inspection_usage,
 )
-from a2a_firewall.core.rate_limit import check_agent
+from a2a_firewall.core.rate_limit import check_agent, check_agent_async, get_backend
 from a2a_firewall.db.models import (
     AgentIdentity,
     DelegationChain,
@@ -44,6 +44,77 @@ from a2a_firewall.detection.layer5_decision import make_decision
 
 logger = logging.getLogger(__name__)
 
+# Proof failures that no policy rule or LLM verdict may override.
+_HARD_BLOCK_VIOLATIONS = frozenset(
+    {
+        "invalid_signature",
+        "message_hash_mismatch",
+        "invalid_timestamp",
+        "invalid_delegation_token",
+        "delegation_token_parse_error",
+    }
+)
+
+# "Not fully inspected" markers. They hold a message for review but are not
+# evidence of an attack, so they are kept out of the threat-intel feed.
+_COVERAGE_GAPS = frozenset({"semantic_layer_unavailable", "partial_inspection"})
+
+
+def _coverage_gap(
+    groq_result: dict[str, Any], matched_rule_action: str | None, workspace: Any
+) -> str | None:
+    """Why an otherwise allowed message must wait for a human, if it must.
+
+    Workspaces opt out with ``fail_mode="open"``; an explicit allow rule wins,
+    as it does over every other semantic verdict.
+    """
+    if matched_rule_action == "allow" or getattr(workspace, "fail_mode", "closed") == "open":
+        return None
+    if groq_result.get("unavailable"):
+        return "semantic_layer_unavailable"
+    if groq_result.get("partial_coverage"):
+        return "partial_inspection"
+    return None
+
+
+def _replay_matches(
+    cached: Any, request_data: dict[str, Any], sender: Any, workspace: Any, payload_hash: str
+) -> bool:
+    """True only if a reused task_id carries the exact request that was decided.
+
+    Otherwise an agent could get a harmless payload allowed and then reuse its
+    task_id to have a different payload waved through (or read another
+    tenant's decision).
+    """
+    return (
+        str(cached.workspace_id) == str(workspace.id)
+        and str(cached.sender_id) == str(sender.id)
+        and str(cached.receiver_id) == str(uuid.UUID(request_data["receiver_agent_id"]))
+        and cached.payload_hash == payload_hash
+        and cached.task_type == request_data.get("task_type")
+        and cached.resource_type == request_data.get("resource_type")
+        and cached.resource_id == request_data.get("resource_id")
+        and cached.action == request_data.get("action")
+    )
+
+
+def _blocked_without_task(
+    request_data: dict[str, Any], reason: str, violations: list[dict[str, Any]], trace_id: str
+) -> dict[str, Any]:
+    """A block response, in the standard shape, for requests that get no Task row."""
+    return {
+        "task_id": request_data["task_id"],
+        "decision": "block",
+        "allowed_to_proceed": False,
+        "risk_score": 1.0,
+        "violations": violations,
+        "review_token": None,
+        "block_reason": reason,
+        "latency_ms": 0,
+        "trace_id": trace_id,
+        "evidence_id": None,
+    }
+
 
 async def run_inspection(
     request_data: dict[str, Any], sender: Any, workspace: Any, db: AsyncSession
@@ -58,7 +129,10 @@ async def run_inspection(
     start = time.monotonic()
 
     # ---------- Per-agent rate limit (layer -1) ----------
-    agent_allowed, agent_count = check_agent(str(sender.id))
+    if get_backend() == "postgres":
+        agent_allowed, agent_count = await check_agent_async(f"agent:{sender.id}", db)
+    else:
+        agent_allowed, agent_count = check_agent(str(sender.id))
     rate_event = {
         "name": "firewall.rate_limit",
         "span_id": uuid.uuid4().hex,
@@ -113,6 +187,8 @@ async def run_inspection(
         upgrade_url = f"{settings.FRONTEND_URL.rstrip('/')}/pricing"
         return {
             "decision": "rate_limited",
+            "allowed_to_proceed": False,
+            "block_reason": "tier_limit_reached",
             "reason": (
                 f"Monthly inspection limit reached ({quota_info['used']}/{quota_info['limit']}). "
                 f"Upgrade at {upgrade_url}"
@@ -177,6 +253,8 @@ async def run_inspection(
         await db.commit()
         return {
             "decision": "block",
+            "allowed_to_proceed": False,
+            "block_reason": spend_reason,
             "reason": f"Blocked: {spend_reason}",
             "risk_score": 1.0,
             "violations": violations,
@@ -341,6 +419,11 @@ async def run_inspection(
         request_data["_delegation_depth"] = delegation_depth
         request_data["_delegation_signature_valid"] = signature_valid
 
+    hard_block_reason = next(
+        (v["violation_type"] for v in violations if v["violation_type"] in _HARD_BLOCK_VIOLATIONS),
+        None,
+    )
+
     # ---------- Layer 0: preflight ----------
     layer_start = time.monotonic()
     pre = await preflight(request_data, sender, workspace, payload_size, db)
@@ -362,6 +445,34 @@ async def run_inspection(
     )
 
     if pre and pre.get("idempotent_replay"):
+        # The task_id is already taken, so these blocks cannot be saved as a Task;
+        # telemetry still records them.
+        if not _replay_matches(pre["cached_task"], request_data, sender, workspace, payload_hash):
+            hard_block_reason = "task_id_conflict"
+            violations.append(
+                {
+                    "layer": "rule",
+                    "violation_type": "task_id_conflict",
+                    "severity": "critical",
+                    "details": {"hint": "task_id was already used for a different request"},
+                }
+            )
+        if hard_block_reason:
+            result = _blocked_without_task(request_data, hard_block_reason, violations, trace_id)
+            await _emit_telemetry(
+                result,
+                request_data,
+                sender,
+                workspace,
+                db,
+                start,
+                trace_events,
+                violations=violations,
+                signature_valid=signature_valid,
+                delegation_chain=delegation_chain,
+                delegation_depth=delegation_depth,
+            )
+            return result
         result = await _replay_response(
             pre["cached_task"], db, trace_id, parent_span_id, trace_events
         )
@@ -380,12 +491,13 @@ async def run_inspection(
         )
         return result
 
-    if pre and pre.get("block"):
-        violations.extend(pre["violations"])
-        risk_score = max(risk_score, pre.get("risk_score", 0))
+    if hard_block_reason or (pre and pre.get("block")):
+        blocked = pre or {}
+        violations.extend(blocked.get("violations", []))
+        risk_score = max(risk_score, blocked.get("risk_score", 0), 1.0 if hard_block_reason else 0)
         result = await _save_and_return(
             "block",
-            pre["reason"],
+            hard_block_reason or blocked["reason"],
             request_data,
             sender,
             workspace,
@@ -791,6 +903,20 @@ async def run_inspection(
 
     # ---------- Layer 5: decision ----------
     decision = make_decision(risk_score, rule_result.get("matched_rule_action"), workspace)
+    gap = _coverage_gap(groq_result, rule_result.get("matched_rule_action"), workspace)
+    if decision == "allow" and gap:
+        decision = "review"
+        violations.append(
+            {
+                "layer": "semantic",
+                "violation_type": gap,
+                "severity": "medium",
+                "details": {
+                    "rationale": groq_result.get("rationale", ""),
+                    "max_inspected_chars": settings.LLM_MAX_PAYLOAD_CHARS,
+                },
+            }
+        )
     trace_events.append(
         {
             "name": "firewall.decision",
@@ -1195,14 +1321,15 @@ async def _save_and_return(
         evidence = None  # evidence failure must never break the decision path
 
     # ---------- STIX / TAXII Auto-Publish (if violations present) ----------
-    if violations and getattr(settings, "TAXII_ENABLED", True):
+    threats = [v for v in violations if v["violation_type"] not in _COVERAGE_GAPS]
+    if threats and getattr(settings, "TAXII_ENABLED", True):
         try:
             from a2a_firewall.core.stix_converter import violations_to_stix_bundle
             from a2a_firewall.core.taxii_server import add_objects, ensure_default_collections
 
             await ensure_default_collections(workspace.id, db)
             bundle = violations_to_stix_bundle(
-                violations,
+                threats,
                 req,
                 decision,
                 risk_score,
@@ -1224,7 +1351,8 @@ async def _save_and_return(
     return {
         "task_id": str(task_id),
         "decision": decision,
-        "allowed_to_proceed": decision in ("allow", "review"),
+        # "review" means wait for a human, never proceed.
+        "allowed_to_proceed": decision == "allow",
         "risk_score": risk_score,
         "violations": violations,
         "review_token": review_token,
@@ -1422,17 +1550,21 @@ async def _replay_response(
 ) -> dict[str, Any]:
     """Return the original decision for a replayed task_id, with the same review_token if pending."""
     review_token: str | None = None
+    decision = cached.decision
     if cached.decision == "review":
-        from sqlalchemy import select
-
         result = await db.execute(select(ReviewItem).where(ReviewItem.task_id == cached.id))
         ri = result.scalar_one_or_none()
         review_token = ri.review_token if ri and ri.status == "pending" else None
+        # Once a human has decided, a retry of the same request gets that decision.
+        if ri and ri.status == "approved":
+            decision = "allow"
+        elif ri and ri.status == "rejected":
+            decision = "block"
 
     return {
         "task_id": str(cached.id),
-        "decision": cached.decision,
-        "allowed_to_proceed": cached.decision in ("allow", "review"),
+        "decision": decision,
+        "allowed_to_proceed": decision == "allow",
         "risk_score": cached.risk_score,
         "violations": [],
         "review_token": review_token,

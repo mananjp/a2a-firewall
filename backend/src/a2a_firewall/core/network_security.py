@@ -11,7 +11,7 @@ import logging
 import socket
 import urllib.parse
 import uuid
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import Request
@@ -187,7 +187,7 @@ async def check_ip_allowlist(
     db: AsyncSession,
 ) -> dict[str, Any]:
     """Verify if client IP is permitted under the workspace IP allowlist policy."""
-    now = datetime.utcnow()
+    now = datetime.now(UTC)  # expires_at is timezone-aware
     stmt = select(IpAllowlistEntry).where(
         IpAllowlistEntry.workspace_id == workspace_id,
         IpAllowlistEntry.is_enabled,

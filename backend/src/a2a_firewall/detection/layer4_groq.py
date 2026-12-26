@@ -359,6 +359,8 @@ async def groq_inspect(
             "rationale": f"LLM layer skipped: {skip_reason}. Configure your LLM API key in Settings -> LLM Provider.",
             "called": False,
             "skipped_reason": skip_reason,
+            # A key that no longer decrypts is an outage; the other reasons are choices.
+            "unavailable": skip_reason == "llm_key_decryption_failed",
             "latency_ms": 0,
             "model": None,
         }
@@ -374,7 +376,9 @@ async def groq_inspect(
             res_copy["cached"] = True
             return res_copy
 
-    payload_excerpt = str(request_data["payload"])[:300]
+    payload_text = json.dumps(request_data["payload"], ensure_ascii=False)
+    partial_coverage = len(payload_text) > settings.LLM_MAX_PAYLOAD_CHARS
+    payload_excerpt = payload_text[: settings.LLM_MAX_PAYLOAD_CHARS]
 
     # Build prompt
     intent_block = ""
@@ -477,6 +481,7 @@ async def groq_inspect(
         result["latency_ms"] = latency_ms
         result["model"] = used_model
         result["called"] = True
+        result["partial_coverage"] = partial_coverage
 
         # Cache result
         if settings.GROQ_CACHE_ENABLED:
@@ -523,6 +528,7 @@ def _groq_unavailable(latency_ms: int, code: str, detail: str) -> dict[str, Any]
         "injection_detected": False,
         "injection_type": "none",
         "hallucination_flags": [code],
+        "unavailable": True,
         "risk_score_delta": 0.0,
         "rationale": f"{code}: {detail[:100]}",
         "latency_ms": latency_ms,
