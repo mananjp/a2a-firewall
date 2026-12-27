@@ -129,8 +129,12 @@ vault_res = firewall.tokenize(
 vault_text = vault_res["tokenized_text"]
 print(f"Tokenized: {vault_text}")
 
-# 2. Safely detokenize when authorized business purpose is provided
-detokenized_res = firewall.detokenize(
+# 2. Restore the text. Agent keys can't do this: use a client with a key from the
+#    API Keys page, in the service that may see the data. It is in the audit log.
+support = A2AFirewall(FirewallConfig(
+    firewall_url="http://localhost:8000", agent_api_key="a2a_sk_..."
+))
+detokenized_res = support.detokenize(
     text=vault_text,
     purpose="customer_support_verification",
 )
