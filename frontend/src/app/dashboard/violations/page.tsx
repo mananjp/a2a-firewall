@@ -305,22 +305,14 @@ function ViolationModal({
 
                 {/* Pipeline */}
                 <div>
-                  <div className="eyebrow mb-2">Inspection Pipeline · Failure Point</div>
-                  <MessageJourneyPipeline
-                    task={task}
-                    decision={task.decision}
-                    riskScore={task.risk_score}
-                    violatingLayer={task.violations?.[0]?.layer ?? task.violating_layer}
-                    animated={true}
-                    compact={false}
-                    className="bg-surface-sunken/60 p-4 rounded-xl border border-hairline"
-                  />
+                  <div className="eyebrow mb-2">Checks of this message</div>
+                  <MessageJourneyPipeline task={task} className="bg-surface-sunken/60" />
                 </div>
 
                 {/* Groq Rationale */}
                 {task.groq_rationale && (
                   <div className="rounded-xl bg-surface-elevated border border-hairline p-4 space-y-1.5">
-                    <div className="eyebrow">Groq Semantic Guard Rationale</div>
+                    <div className="eyebrow">What the AI model said</div>
                     <p className="text-[13px] text-ink-primary italic leading-relaxed">
                       &quot;{task.groq_rationale}&quot;
                     </p>

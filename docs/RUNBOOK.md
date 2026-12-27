@@ -230,12 +230,15 @@ All settings live in `backend/src/a2a_firewall/core/config.py` and read from `.e
 | Setting | Default | Purpose |
 |---|---|---|
 | `DATABASE_URL` | (required) | Postgres connection string |
+| `DATABASE_PREPARED_STATEMENTS` | on, except for host names with `pooler` | Reuses prepared statements, which makes each message much faster. Set `false` behind a PgBouncer of your own in transaction mode |
 | `GROQ_API_KEY` | empty | Optional: Groq API key for layer 4. Without it, messages are checked without an LLM |
 | `DEFAULT_TIER` | `free` | Tier of accounts without a subscription; `enterprise` for an installation of your own (no limits) |
 | `SECRET_KEY` | (required) | Used for any JWT signing (future) |
 | `API_KEY_SALT` | (required) | Salt for API key hashing |
 | `DEBUG` | false | SQLAlchemy echo + FastAPI debug |
 | `ALLOWED_ORIGINS` | `http://localhost:3000` | Addresses of the dashboard, comma-separated (CORS) |
+| `TRUSTED_PROXY_COUNT` | 1 | Reverse proxies in front of the server. IP rules and the audit log take the caller's address from the `X-Forwarded-For` entries these add. Set 0 if callers reach the server directly: they can write that header themselves |
+| `TRUST_CLOUDFLARE_IP` | false, on Render true | Take the caller's address from `CF-Connecting-IP`. Only where every request comes through Cloudflare |
 | `MAX_PAYLOAD_BYTES` | 102400 | Layer 0 preflight size limit |
 | `ALLOW_PRIVATE_URLS` | false | Lets workspaces use LLM servers, threat feeds and callbacks on private addresses and without https, such as a local Ollama. Only for an installation of your own: anyone who can sign up could make the server contact its internal network |
 | `DEFAULT_FAIL_MODE` | closed | Workspace fail_mode default |
@@ -286,6 +289,18 @@ By default, allowlist entries only limit agents and API keys, so the dashboard o
 UPDATE ip_allowlist_entries SET is_enabled = false
 WHERE workspace_id = '<workspace id>' AND scope IN ('all', 'dashboard');
 ```
+
+### Every message is refused with `all_agents_stopped`
+
+Someone stopped all agents. The dashboard says so on every page, and the audit log says who did it and why. To go on, click **Resume agents** or send `POST /v1/agents/resume-all`. Held messages can't be approved until then.
+
+### Nothing is blocked
+
+The workspace is probably in log-only mode: see the note on top of the dashboard, or **Mode** on the **Workspace** page. Messages that would have been stopped have `log_only` in the answer.
+
+### Agents go on although the firewall is down
+
+They use `fail_mode="open"` in the SDK. Each message that passed without a check leaves a warning in the agent's log (logger `a2a_firewall.sdk`). Use `"closed"` to block instead.
 
 ### "This workspace has no password yet", or a forgotten password
 

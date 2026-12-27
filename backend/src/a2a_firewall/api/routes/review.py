@@ -104,6 +104,8 @@ async def decide_review(
     if item.status != "pending":
         raise HTTPException(409, f"Already {item.status}")
     if body.action == "approve":
+        if ws.agents_stopped_at:
+            raise HTTPException(409, "All agents are stopped. Resume them first.")
         task = await db.get(Task, item.task_id)
         if task and await find_quarantine(
             db, ws.id, root_task_id=task.root_task_id, task_ids=(task.id,)

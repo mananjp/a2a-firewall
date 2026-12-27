@@ -1,5 +1,6 @@
 import type {
   Agent,
+  AgentDetails,
   AgentPermission,
   AgentWithKey,
   ApiKeyItem,
@@ -8,6 +9,7 @@ import type {
   LineageNode,
   LoginResponse,
   Me,
+  PipelineStep,
   Policy,
   ReviewItem,
   StatsOverview,
@@ -268,6 +270,7 @@ export const workspaces = {
     block_threshold?: number;
     default_deny?: boolean;
     ips_mode?: string;
+    enforcement?: "enforce" | "log_only";
     jurisdiction?: string;
     industry?: string;
     compliance_frameworks?: string[];
@@ -300,15 +303,22 @@ export const apiKeys = {
 export const agents = {
   list: () => request<Agent[]>("/v1/agents"),
   get: (id: string) => request<Agent>(`/v1/agents/${id}`),
-  register: (body: {
-    name: string;
-    description?: string;
-    capabilities?: string[];
-  }) =>
+  register: (
+    body: { name: string; description?: string; capabilities?: string[] } & AgentDetails
+  ) =>
     request<AgentWithKey>("/v1/agents", {
       method: "POST",
       body: JSON.stringify(body),
     }),
+  update: (id: string, details: AgentDetails) =>
+    request<Agent>(`/v1/agents/${id}`, { method: "PATCH", body: JSON.stringify(details) }),
+  stopAll: (reason: string) =>
+    request<{ agents_stopped_at: string }>("/v1/agents/stop-all", {
+      method: "POST",
+      body: JSON.stringify({ reason }),
+    }),
+  resumeAll: () =>
+    request<{ agents_stopped_at: null }>("/v1/agents/resume-all", { method: "POST" }),
   suspend: (id: string) =>
     request<{ id: string; status: string }>(`/v1/agents/${id}/suspend`, {
       method: "POST",
@@ -342,6 +352,8 @@ export interface RecentTask {
   id: string;
   task_type: string;
   decision: string;
+  /** Set in log-only mode: the message passed, but this is what would have happened. */
+  would_decide?: "allow" | "block" | "review" | null;
   risk_score: number;
   decision_reason: string | null;
   total_latency_ms: number | null;
@@ -350,7 +362,7 @@ export interface RecentTask {
   depth: number;
   trace_id: string | null;
   created_at: string;
-  violating_layer?: string | null;
+  steps?: PipelineStep[];
   violations?: Array<{
     layer: string;
     violation_type?: string;
@@ -1073,7 +1085,8 @@ export const complianceExtended = {
   posture: () =>
     request<{
       workspace_id: string;
-      overall_compliance_score: number;
+      /** null: no pack is installed */
+      overall_compliance_score: number | null;
       installed_frameworks_count: number;
       frameworks: Record<
         string,

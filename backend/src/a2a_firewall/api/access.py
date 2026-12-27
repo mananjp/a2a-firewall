@@ -30,6 +30,7 @@ _ROUTES: tuple[_R, ...] = (
     ("GET", r"/v1/workspaces/me", None),
     ("PATCH", r"/v1/workspaces/me", "policies:write"),
     ("POST", r"/v1/workspaces/me/rotate-key", "keys:manage"),
+    ("POST", r"/v1/agents/(stop-all|resume-all)", "soc:write"),
     ("GET", r"/v1/(agents|schemas)(/.*)?", "agents:read"),
     ("*", r"/v1/(agents|schemas)(/.*)?", "agents:write"),
     ("GET", r"/v1/identity/.*", "agents:read"),

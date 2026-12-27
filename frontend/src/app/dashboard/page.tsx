@@ -161,7 +161,7 @@ export default function DashboardPage() {
         <PageHeader
           eyebrow="Security Operations Center"
           title="SOC Dashboard"
-          description="Real-time multi-agent threat triage, MITRE ATT&CK mapping, six-layer inspection verdicts, and message governance."
+          description="Alerts, decisions and what each check found in the messages between your agents."
         />
         <div className="flex items-center gap-2">
           <Link href="/dashboard/simulation">
@@ -521,67 +521,58 @@ export default function DashboardPage() {
         </div>
       </div>
 
-      {/* Signature Inspection Visualizer */}
-      <div>
-        <div className="flex items-center justify-between mb-2">
-          <div className="eyebrow">Signature Inspection Engine</div>
-          <span className="text-[11px] font-mono text-ink-muted">Live Pipeline Interception</span>
+      {/* What each check did with the newest message */}
+      {recentTasks?.[0] && (
+        <div>
+          <div className="eyebrow mb-2">Checks of the newest message</div>
+          <MessageJourneyPipeline key={recentTasks[0].id} task={recentTasks[0]} />
         </div>
-        <MessageJourneyPipeline
-          task={recentTasks?.[0]}
-          decision={recentTasks?.[0]?.decision ?? "allow"}
-          riskScore={recentTasks?.[0]?.risk_score ?? 0}
-          violatingLayer={recentTasks?.[0]?.violating_layer ?? recentTasks?.[0]?.decision_reason ?? undefined}
-          totalLatencyMs={recentTasks?.[0]?.total_latency_ms ?? statsData?.avg_latency_ms ?? 14}
-          groqCalled={recentTasks?.[0]?.groq_called ?? true}
-          intentDriftScore={0.12}
-        />
-      </div>
+      )}
 
       {/* Operational Latency & Telemetry Grid */}
       <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
         <Card>
           <div className="flex items-center justify-between text-ink-muted mb-2">
-            <span className="eyebrow">Avg Latency</span>
+            <span className="eyebrow">Average time</span>
             <Clock size={14} className="text-info" />
           </div>
           <div className="text-[22px] font-bold font-mono text-ink-primary">
-            {statsData?.avg_latency_ms ?? 0}<span className="text-[13px] font-normal text-ink-muted">ms</span>
+            {statsData?.avg_latency_ms ?? "–"} <span className="text-[13px] font-normal text-ink-muted">ms</span>
           </div>
-          <p className="text-[11px] text-ink-muted mt-1">End-to-end 6-layer pipeline</p>
+          <p className="text-[11px] text-ink-muted mt-1">Per message, inside the firewall</p>
         </Card>
 
         <Card>
           <div className="flex items-center justify-between text-ink-muted mb-2">
-            <span className="eyebrow">Groq Guard Calls</span>
+            <span className="eyebrow">AI model checks</span>
             <Zap size={14} className="text-review" />
           </div>
           <div className="text-[22px] font-bold font-mono text-ink-primary">
-            {statsData?.groq_calls_today ?? 0}
+            {statsData?.groq_calls_today ?? "–"}
           </div>
-          <p className="text-[11px] text-ink-muted mt-1">Semantic intent & injection guards</p>
+          <p className="text-[11px] text-ink-muted mt-1">Messages that an AI model judged</p>
         </Card>
 
         <Card>
           <div className="flex items-center justify-between text-ink-muted mb-2">
-            <span className="eyebrow">Identity Checks</span>
-            <KeyRound size={14} className="text-allow" />
+            <span className="eyebrow">Invalid signatures</span>
+            <KeyRound size={14} className={telemetryData?.identity_failures ? "text-block" : "text-allow"} />
           </div>
-          <div className="text-[22px] font-bold font-mono text-allow">
-            {telemetryData?.total_events ? telemetryData.total_events - (telemetryData.identity_failures ?? 0) : 0}
+          <div className={`text-[22px] font-bold font-mono ${telemetryData?.identity_failures ? "text-block" : "text-allow"}`}>
+            {telemetryData?.identity_failures ?? "–"}
           </div>
-          <p className="text-[11px] text-ink-muted mt-1">Ed25519 cryptographic signatures</p>
+          <p className="text-[11px] text-ink-muted mt-1">Signed messages that failed the check</p>
         </Card>
 
         <Card>
           <div className="flex items-center justify-between text-ink-muted mb-2">
-            <span className="eyebrow">Scope Violations</span>
+            <span className="eyebrow">Delegation violations</span>
             <ShieldAlert size={14} className={telemetryData?.scope_violations ? "text-block" : "text-allow"} />
           </div>
           <div className={`text-[22px] font-bold font-mono ${telemetryData?.scope_violations ? "text-block" : "text-allow"}`}>
-            {telemetryData?.scope_violations ?? 0}
+            {telemetryData?.scope_violations ?? "–"}
           </div>
-          <p className="text-[11px] text-ink-muted mt-1">Caveat amplification attempts</p>
+          <p className="text-[11px] text-ink-muted mt-1">Messages beyond what was delegated</p>
         </Card>
       </div>
 
@@ -683,6 +674,11 @@ export default function DashboardPage() {
                   >
                     <div className="flex items-center gap-3">
                       <Badge variant={decisionVariant(t.decision)}>{t.decision}</Badge>
+                      {t.would_decide && t.would_decide !== "allow" && (
+                        <Badge variant={decisionVariant(t.would_decide)}>
+                          {t.would_decide === "block" ? "would block" : "would hold"}
+                        </Badge>
+                      )}
                       <span className="font-mono text-[12.5px] text-ink-primary font-semibold">
                         {t.task_type}
                       </span>
@@ -693,7 +689,7 @@ export default function DashboardPage() {
 
                     <div className="flex items-center gap-3 text-ink-muted font-mono text-[11px]">
                       <span>Risk: {t.risk_score.toFixed(2)}</span>
-                      <span>{t.total_latency_ms ?? 12}ms</span>
+                      {t.total_latency_ms !== null && <span>{t.total_latency_ms} ms</span>}
                       <span className="text-ink-muted text-[10px] hidden sm:inline">
                         {new Date(t.created_at).toLocaleTimeString([], { timeZone: 'UTC' })} UTC
                       </span>
@@ -706,16 +702,7 @@ export default function DashboardPage() {
 
                   {isExpanded && (
                     <div className="p-4 border-t border-hairline bg-surface-elevated/70 space-y-3">
-                      <MessageJourneyPipeline
-                        task={t}
-                        decision={t.decision}
-                        riskScore={t.risk_score}
-                        violatingLayer={t.violating_layer ?? t.decision_reason ?? undefined}
-                        totalLatencyMs={t.total_latency_ms ?? undefined}
-                        groqCalled={t.groq_called}
-                        animated={false}
-                        className="bg-surface-sunken p-4"
-                      />
+                      <MessageJourneyPipeline task={t} className="bg-surface-sunken" />
                       <div className="flex items-center justify-between pt-2 border-t border-hairline text-[11.5px] font-mono">
                         <span className="text-ink-muted">
                           Created at: {new Date(t.created_at).toLocaleString([], { timeZone: 'UTC' })} UTC

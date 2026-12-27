@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import secrets
 from datetime import UTC, datetime
+from functools import lru_cache
 from typing import TYPE_CHECKING
 
 from a2a_firewall.core.config import settings
@@ -36,7 +37,13 @@ def derive_workspace_signing_seed(workspace_id: str) -> bytes:
     anyone who merely knows the workspace UUID — closing the forgeability hole
     in the previous scheme, which used a raw, unsalted SHA-256 of the public ID.
     """
-    material = f"{settings.API_KEY_SALT}:{workspace_id}".encode()
+    return _signing_seed(settings.API_KEY_SALT, workspace_id)
+
+
+@lru_cache(maxsize=10_000)
+def _signing_seed(salt: str, workspace_id: str) -> bytes:
+    """Slow on purpose, and every message needs it: so only once per workspace."""
+    material = f"{salt}:{workspace_id}".encode()
     return hashlib.pbkdf2_hmac(
         "sha256",
         material,

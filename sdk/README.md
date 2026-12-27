@@ -50,7 +50,7 @@ firewall = A2AFirewall(FirewallConfig(
     agent_id="agent-planner-01",
     workspace_id="ws-primary",
     agent_private_key="ed25519-private-key-hex",  # optional: enables message signing
-    fail_mode="closed",  # "closed" = block on error, "open" = allow on error
+    fail_mode="closed",  # if the firewall can't be reached: "closed" blocks, "open" lets it pass
 ))
 
 # 1. Send task through firewall
@@ -64,6 +64,10 @@ print(f"Decision: {response.decision}")          # "allow" | "block" | "review"
 print(f"Risk score: {response.risk_score}")      # 0.0 to 1.0
 print(f"Evidence ID: {response.evidence_id}")    # Ed25519 signed decision envelope
 ```
+
+**If the firewall can't be reached**, answers with an error (429 or 5xx) or takes too long, `fail_mode="open"` lets the message pass and logs a warning, so your agent keeps working. `"closed"` raises an error instead. A refused request, for example because of a wrong key, always raises one.
+
+**In log-only mode** (a setting of the workspace) every message is allowed, and `response.log_only` says what would have happened: `{"decision": "block", "reason": "permission_denied"}`.
 
 ---
 

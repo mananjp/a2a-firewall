@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { afterEach, describe, it, expect, vi } from 'vitest';
 import {
   generateEd25519Keypair,
   signMessage,
@@ -11,6 +11,7 @@ import {
   tokenToCompact,
   tokenFromCompact,
   A2AFirewall,
+  FirewallBlockedError,
 } from './index';
 
 describe('Ed25519 Signing & Verification', () => {
@@ -340,5 +341,48 @@ describe('message hash matches the Python server', () => {
     expect(computeMessageHash({ a: 1, b: undefined }, 's', 'r', 1.5)).toBe(
       computeMessageHash({ a: 1 }, 's', 'r', 1.5),
     );
+  });
+});
+
+describe('when the firewall cannot check a message', () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  const send = (failMode: 'open' | 'closed') =>
+    new A2AFirewall({ firewallUrl: 'http://firewall', agentApiKey: 'agt_x', agentId: 'a', workspaceId: 'w', failMode })
+      .send({ receiverAgentId: 'b', taskType: 'research', payload: { query: 'hello' } });
+  const refused = () => vi.spyOn(globalThis, 'fetch').mockRejectedValue(new TypeError('fetch failed'));
+  const answers = (status: number, body: unknown = {}) =>
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(JSON.stringify(body), { status }));
+
+  it('lets the message pass when open, and says so', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    refused();
+    expect(await send('open')).toMatchObject({ allowed: true, latencyMs: -1 });
+    for (const status of [429, 500, 502, 503]) {
+      answers(status);
+      expect(await send('open')).toMatchObject({ allowed: true, latencyMs: -1 });
+    }
+    expect(warn).toHaveBeenCalledTimes(5);
+  });
+
+  it('stops the message when closed', async () => {
+    refused();
+    await expect(send('closed')).rejects.toBeInstanceOf(FirewallBlockedError);
+    answers(503);
+    await expect(send('closed')).rejects.toThrow('503');
+  });
+
+  it('reports a refused request in both modes', async () => {
+    for (const status of [401, 403, 422]) {
+      answers(status);
+      await expect(send('open')).rejects.toThrow(String(status));
+      await expect(send('closed')).rejects.toThrow(String(status));
+    }
+  });
+
+  it('says what log-only mode would have done', async () => {
+    const would = { decision: 'block', reason: 'permission_denied' };
+    answers(200, { task_id: 't', decision: 'allow', allowed_to_proceed: true, risk_score: 1, log_only: would });
+    expect(await send('closed')).toMatchObject({ allowed: true, logOnly: would });
   });
 });

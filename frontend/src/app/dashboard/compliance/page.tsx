@@ -148,10 +148,12 @@ export default function CompliancePage() {
             </div>
             <div className="mt-3">
               <div className="text-3xl font-bold font-mono text-emerald-400">
-                {posture?.overall_compliance_score || 100}%
+                {posture?.overall_compliance_score != null && installed.length ? `${posture.overall_compliance_score}%` : "–"}
               </div>
               <p className="mt-1 text-xs text-ink-muted">
-                Average of {installed.length} installed packs. Every unresolved finding costs a pack 5 points.
+                {installed.length
+                  ? `Average of ${installed.length} installed ${installed.length === 1 ? "pack" : "packs"}. Every unresolved finding costs a pack 5 points.`
+                  : "Install a pack to get a score."}
               </p>
             </div>
           </CardContent>

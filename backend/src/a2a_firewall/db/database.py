@@ -5,11 +5,20 @@ import os
 import socket
 import ssl
 import sys
+import time
 from collections.abc import AsyncGenerator, Mapping
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
+from sqlalchemy import event
 from sqlalchemy.engine import Result
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.exc import InvalidatePoolError
+from sqlalchemy.ext.asyncio import (
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
 from sqlalchemy.orm import DeclarativeBase
 from sqlalchemy.pool import NullPool
 
@@ -192,13 +201,48 @@ async def execute_query_safe(
         raise
 
 
+def statement_cache_args(url: str) -> dict[str, int]:
+    """Turn off the cache for prepared statements where they can't be reused.
+
+    A pooler in transaction mode (Neon and Supabase hosts named "pooler", PgBouncer) gives each
+    transaction another server connection. Everywhere else the cache saves two of three round
+    trips per statement.
+    """
+    reuse = settings.DATABASE_PREPARED_STATEMENTS
+    if reuse is None:
+        reuse = "pooler" not in (urlsplit(url).hostname or "")
+    return {} if reuse else {"statement_cache_size": 0, "prepared_statement_cache_size": 0}
+
+
+PING_AFTER_SECONDS = 5
+
+
+def ping_after_a_pause(engine: AsyncEngine) -> None:
+    """Check a pooled connection that was idle: databases and networks close those.
+
+    pool_pre_ping would do it for every transaction, and one message has several.
+    """
+    pool_events = engine.sync_engine
+
+    @event.listens_for(pool_events, "checkin")
+    def returned(dbapi_connection: Any, record: Any) -> None:
+        record.info["returned_at"] = time.monotonic()
+
+    @event.listens_for(pool_events, "checkout")
+    def taken(dbapi_connection: Any, record: Any, proxy: Any) -> None:
+        returned_at = record.info.get("returned_at")
+        if returned_at is None or time.monotonic() - returned_at < PING_AFTER_SECONDS:
+            return
+        try:
+            pool_events.dialect.do_ping(dbapi_connection)
+        except Exception as exc:
+            # The pool then opens a new connection, and drops the others that are as old
+            raise InvalidatePoolError from exc
+
+
 # Connection arguments for asyncpg.
-# In transaction-pooling mode (e.g. Neon, PgBouncer, Supabase poolers),
-# asyncpg's prepared statement cache should be disabled to prevent
-# duplicate prepared statements and closed connection errors across pooler backends.
 _connect_args: dict[str, Any] = {
-    "statement_cache_size": 0,
-    "prepared_statement_cache_size": 0,
+    **statement_cache_args(settings.DATABASE_URL),
     "timeout": 30,
     "command_timeout": 60,
     "server_settings": {
@@ -215,7 +259,6 @@ if settings.DATABASE_SSL_REQUIRED:
 
 _engine_kwargs: dict[str, Any] = {
     "echo": settings.DEBUG,
-    "pool_pre_ping": settings.DATABASE_POOL_PRE_PING,
     "pool_recycle": settings.DATABASE_POOL_RECYCLE_SECONDS,
 }
 
@@ -237,6 +280,8 @@ engine = create_async_engine(
     settings.DATABASE_URL,
     **_engine_kwargs,
 )
+if settings.DATABASE_POOL_PRE_PING:
+    ping_after_a_pause(engine)
 AsyncSessionLocal = async_sessionmaker(engine, class_=ResilientAsyncSession, expire_on_commit=False)
 async_session_maker = AsyncSessionLocal
 

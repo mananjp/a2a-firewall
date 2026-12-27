@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
@@ -71,6 +71,7 @@ async def get_my_workspace(
         "name": ws.name,
         "admin_email": ws.admin_email,
         **workspace_settings(ws),
+        "agents_stopped_at": ws.agents_stopped_at.isoformat() if ws.agents_stopped_at else None,
         "created_at": str(ws.created_at),
         "api_key_created_at": ws.api_key_created_at.isoformat() if ws.api_key_created_at else None,
     }
@@ -108,6 +109,7 @@ def workspace_settings(ws: Workspace) -> dict[str, Any]:
         "industry": ws.industry,
         "compliance_frameworks": ws.compliance_frameworks or [],
         "ips_mode": ws.ips_mode or "block",
+        "enforcement": ws.enforcement,
     }
 
 
@@ -136,6 +138,7 @@ class WorkspaceUpdate(BaseModel):
     industry: str | None = None
     compliance_frameworks: list[str] | None = None
     ips_mode: str | None = None
+    enforcement: Literal["enforce", "log_only"] | None = None
 
 
 @router.patch("/me")
@@ -177,6 +180,8 @@ async def update_my_workspace(
                 status_code=400, detail=f"ips_mode must be one of: {', '.join(valid_modes)}"
             )
         ws.ips_mode = body.ips_mode
+    if body.enforcement is not None:
+        ws.enforcement = body.enforcement
     record_settings_change(db, ws, before)
     await db.commit()
     await db.refresh(ws)

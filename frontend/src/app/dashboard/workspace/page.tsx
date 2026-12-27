@@ -10,6 +10,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { CardSkeleton } from "@/components/ui/skeleton";
 import { useToast } from "@/components/ui/toast";
+import { useAccess } from "@/components/access";
 import { Settings2, Save, Loader2, Globe, Shield, ScrollText, Building2 } from "lucide-react";
 
 const JURISDICTIONS = [
@@ -33,10 +34,12 @@ const INDUSTRIES = [
 
 export default function WorkspacePage() {
   const { toast } = useToast();
+  const { refresh: refreshBanner } = useAccess();
   const { data: ws, loading, error: loadErr, refresh } = usePolling<Workspace>(
     useCallback((_signal) => workspaces.me(), []), 30000
   );
 
+  const [enforcement, setEnforcement] = useState<"enforce" | "log_only">("enforce");
   const [failMode, setFailMode] = useState("closed");
   const [groqThreshold, setGroqThreshold] = useState("0.3");
   const [blockThreshold, setBlockThreshold] = useState("0.8");
@@ -51,6 +54,7 @@ export default function WorkspacePage() {
   useEffect(() => {
     if (ws && !initialized.current) {
       initialized.current = true;
+      setEnforcement(ws.enforcement ?? "enforce");
       setFailMode(ws.fail_mode);
       setGroqThreshold(String(ws.groq_threshold));
       setBlockThreshold(String(ws.block_threshold));
@@ -66,6 +70,7 @@ export default function WorkspacePage() {
     setSaving(true);
     try {
       await workspaces.update({
+        enforcement,
         fail_mode: failMode as "open" | "closed",
         groq_threshold: parseFloat(groqThreshold),
         block_threshold: parseFloat(blockThreshold),
@@ -77,6 +82,7 @@ export default function WorkspacePage() {
       toast({ title: "Workspace updated", description: "Configuration & compliance jurisdiction saved.", variant: "success" });
       setDirty(false);
       refresh();
+      void refreshBanner();
     } catch (err) {
       toast({ title: "Update failed", description: err instanceof Error ? err.message : "Unknown error", variant: "error" });
     } finally { setSaving(false); }
@@ -109,6 +115,23 @@ export default function WorkspacePage() {
                 <span className="text-[14px] font-medium tracking-tight">Detection Thresholds & Mode</span>
               </div>
               <form onSubmit={handleSave} className="space-y-4">
+                <div>
+                  <label htmlFor="enforcement" className="eyebrow mb-1.5 block">Mode</label>
+                  <select
+                    id="enforcement"
+                    value={enforcement}
+                    onChange={e => { setEnforcement(e.target.value as "enforce" | "log_only"); setDirty(true); }}
+                    className="h-9 w-full rounded-md border border-border bg-surface-elevated px-3 text-[13px] text-foreground focus:outline-none focus:ring-2 focus:ring-accent/30 focus:border-accent transition-colors duration-150"
+                  >
+                    <option value="enforce">Enforce (block and hold messages)</option>
+                    <option value="log_only">Log only (let every message pass)</option>
+                  </select>
+                  <p className="mt-1.5 text-[11.5px] leading-relaxed text-muted-foreground">
+                    {enforcement === "enforce"
+                      ? "Messages that break a rule are blocked, or wait for a person."
+                      : "To try the firewall without any effect on your agents. It records what it would have blocked or held. Suspended agents and quarantined workflows stay stopped."}
+                  </p>
+                </div>
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                   <div>
                     <label className="eyebrow mb-1.5 block">Fail Mode</label>

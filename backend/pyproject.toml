@@ -29,6 +29,7 @@ select = [
     "UP",  # pyupgrade
     "SIM", # flake8-simplify
     "C4",  # flake8-comprehensions
+    "DTZ003", "DTZ005", # times without a time zone (the database takes them as local time)
     "ASYNC", # flake8-async
 ]
 ignore = [

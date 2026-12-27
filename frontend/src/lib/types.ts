@@ -16,6 +16,10 @@ export interface Workspace {
   industry?: string | null;
   compliance_frameworks?: string[];
   ips_mode?: string;
+  /** log_only: every message passes, and what would have been stopped is recorded. */
+  enforcement?: "enforce" | "log_only";
+  /** Set while someone has stopped all agents. */
+  agents_stopped_at?: string | null;
   created_at: string;
   /** When the workspace key was made. Null if an older version gave it out at sign-in. */
   api_key_created_at?: string | null;
@@ -49,7 +53,15 @@ export interface Invite {
   has_account: boolean;
 }
 
-export interface Agent {
+export type AgentAutonomy = "suggests" | "asks_first" | "acts_alone";
+
+export interface AgentDetails {
+  owner?: string | null;
+  purpose?: string | null;
+  autonomy?: AgentAutonomy | null;
+}
+
+export interface Agent extends AgentDetails {
   id: string;
   name: string;
   description?: string;
@@ -141,9 +153,22 @@ export interface FirewallResponse {
   trace_id?: string;
 }
 
+/** What one check of the pipeline did with a message. A check that is missing did not run. */
+export interface PipelineStep {
+  check: string;
+  /** null: not measured */
+  duration_ms: number | null;
+  found: boolean;
+  attributes: Record<string, unknown>;
+}
+
 export interface TaskDetail {
   id: string;
   decision: Decision;
+  would_decide?: Decision | null;
+  decision_reason?: string | null;
+  total_latency_ms?: number | null;
+  steps?: PipelineStep[];
   risk_score: number;
   groq_rationale: string | null;
   groq_injection_detected: boolean | null;
@@ -152,8 +177,6 @@ export interface TaskDetail {
   task_type: string;
   trace_id?: string;
   span_id?: string;
-  violating_layer?: string;
-  intent_drift_score?: number;
   violations: Array<{
     layer: string;
     type: string;
@@ -187,6 +210,8 @@ export interface StatsOverview {
   total_tasks: number;
   blocked: number;
   blocked_pct: number;
+  /** Passed in log-only mode, but would have been blocked or held. */
+  would_stop?: number;
   groq_calls_today: number;
   avg_latency_ms: number;
 }

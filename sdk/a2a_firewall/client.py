@@ -111,6 +111,8 @@ class FirewallResponse:
     latency_ms: int = 0
     trace_id: Optional[str] = None
     evidence_id: Optional[str] = None
+    # In log-only mode: what the firewall would have decided, and why. The message passed.
+    log_only: Optional[dict[str, Any]] = None
 
 
 class FirewallBlockedError(Exception):
@@ -387,7 +389,7 @@ class A2AFirewall:
             "declared_intent": declared_intent,
             "trace_id": self._ctx.get("trace_id"),
             "parent_span_id": self._ctx.get("span_id"),
-            "sdk_version": "0.5.0",
+            "sdk_version": "0.5.2",
             "depth": depth,
             "sender_signature": signature,
             "message_hash": msg_hash,
@@ -401,7 +403,7 @@ class A2AFirewall:
         # ── OTel (auto when opentelemetry-api installed) ──
         span = None
         if _OTEL_AVAILABLE:
-            span = trace.get_tracer("a2a-firewall-sdk", "0.5.0").start_span(
+            span = trace.get_tracer("a2a-firewall-sdk", "0.5.2").start_span(
                 "firewall.inspect",
                 kind=SpanKind.CLIENT,
                 attributes={
@@ -429,32 +431,31 @@ class A2AFirewall:
                 latency_ms=data.get("latency_ms", 0),
                 trace_id=data.get("trace_id"),
                 evidence_id=data.get("evidence_id"),
+                log_only=data.get("log_only"),
             )
             if span:
                 span.set_attribute("decision", fw.decision)
                 span.set_attribute("risk_score", fw.risk_score)
                 span.set_status(Status(StatusCode.OK))
-        except httpx.TimeoutException:
+        except httpx.TransportError as e:  # a timeout, or no connection at all
             if span:
-                span.set_status(Status(StatusCode.ERROR, "timeout"))
-                span.record_exception("firewall_unreachable")
-            if self.config.fail_mode == "closed":
-                raise FirewallBlockedError(task_id, "firewall_unreachable", 1.0, [])
-            return FirewallResponse(
-                task_id=task_id,
-                decision="allow",
-                allowed=True,
-                risk_score=0.0,
-                violations=[],
-                latency_ms=-1,
-            )
-        except httpx.HTTPStatusError as e:
-            if span:
-                span.set_status(
-                    Status(StatusCode.ERROR, f"HTTP {e.response.status_code}")
-                )
+                span.set_status(Status(StatusCode.ERROR, "unreachable"))
                 span.record_exception(e)
-            raise RuntimeError(f"Firewall HTTP error: {e.response.status_code}") from e
+            if self.config.fail_mode == "closed":
+                raise FirewallBlockedError(
+                    task_id, "firewall_unreachable", 1.0, []
+                ) from e
+            return self._passed_unchecked(task_id, type(e).__name__)
+        except httpx.HTTPStatusError as e:
+            status = e.response.status_code
+            if span:
+                span.set_status(Status(StatusCode.ERROR, f"HTTP {status}"))
+                span.record_exception(e)
+            # These say that the firewall can't check anything now. Every other status is
+            # about this request, such as a wrong key, and must not go unnoticed.
+            if self.config.fail_mode == "open" and (status == 429 or status >= 500):
+                return self._passed_unchecked(task_id, f"HTTP {status}")
+            raise RuntimeError(f"Firewall HTTP error: {status}") from e
         finally:
             if span:
                 span.end()
@@ -468,6 +469,23 @@ class A2AFirewall:
             )
 
         return fw
+
+    @staticmethod
+    def _passed_unchecked(task_id: str, problem: str) -> FirewallResponse:
+        """The answer when the firewall can't check a message and fail_mode is "open"."""
+        _sdk_logger.warning(
+            "Message %s was not checked, because the firewall is unavailable (%s)",
+            task_id,
+            problem,
+        )
+        return FirewallResponse(
+            task_id=task_id,
+            decision="allow",
+            allowed=True,
+            risk_score=0.0,
+            violations=[],
+            latency_ms=-1,
+        )
 
     # -- Review polling --
 

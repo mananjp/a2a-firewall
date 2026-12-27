@@ -366,7 +366,7 @@ async def update_member(
     if body.is_active is not None:
         member.is_active = body.is_active
 
-    member.updated_at = datetime.utcnow()
+    member.updated_at = datetime.now(UTC)
     add_audit_entry(
         db,
         ws,

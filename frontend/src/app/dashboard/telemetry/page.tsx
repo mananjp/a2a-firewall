@@ -10,7 +10,6 @@ import { Card } from "@/components/ui/card";
 import { Badge, decisionVariant } from "@/components/ui/badge";
 import { EmptyState } from "@/components/ui/empty-state";
 import { Skeleton, StatsGridSkeleton, TableSkeleton } from "@/components/ui/skeleton";
-import { MessageJourneyPipeline } from "@/components/pipeline/message-journey-pipeline";
 import {
   Activity,
   KeyRound,
@@ -24,7 +23,7 @@ import {
 } from "lucide-react";
 import { motion, AnimatePresence } from "framer-motion";
 
-const EVENT_TYPES = ["all", "firewall.inspection", "identity.verification", "delegation.scope_check"];
+const EVENT_TYPES = ["all", "a2a.inspection", "a2a.identity_failure", "a2a.scope_violation"];
 const DECISIONS = ["all", "allow", "block", "review"];
 
 export default function TelemetryPage() {
@@ -92,7 +91,7 @@ export default function TelemetryPage() {
           items={EVENT_TYPES}
           value={eventType}
           onChange={(v) => setEventType(v === "all" ? undefined : v)}
-          labelOf={(t) => (t === "all" ? "All Types" : t.split(".").pop() ?? t)}
+          labelOf={(t) => (t === "all" ? "All Types" : t.replace("a2a.", "").replace("_", " "))}
         />
         <FilterGroup
           label="Verdict"
@@ -174,10 +173,12 @@ export default function TelemetryPage() {
                     <td className="px-4 py-3">
                       {evt.signature_valid === false ? (
                         <Badge variant="block">Invalid</Badge>
-                      ) : (
+                      ) : evt.signature_valid ? (
                         <span className="text-allow text-[11px] font-mono flex items-center gap-1">
                           <ShieldCheck size={12} /> Valid
                         </span>
+                      ) : (
+                        <span className="text-[11px] text-ink-muted">Not signed</span>
                       )}
                     </td>
                     <td className="px-4 py-3 font-mono text-[11px] text-ink-muted tabular-nums">

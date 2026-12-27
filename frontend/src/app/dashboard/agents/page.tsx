@@ -3,7 +3,14 @@
 import { useState, useCallback, type FormEvent } from "react";
 import { agents, agentSecurity, ips } from "@/lib/api";
 import { usePolling } from "@/hooks/use-polling";
-import type { Agent, AgentWithKey, AgentVulnerability, InventoryComponent } from "@/lib/types";
+import type { Agent, AgentDetails, AgentWithKey, AgentVulnerability, InventoryComponent } from "@/lib/types";
+import { useAccess } from "@/components/access";
+import {
+  AgentDetailsDialog,
+  AgentDetailsFields,
+  AUTONOMY,
+  StopAllDialog,
+} from "@/components/agents/agent-details";
 import { PermissionsDialog } from "@/components/agents/permissions-dialog";
 import { PageHeader } from "@/components/layout/page-header";
 import { Button } from "@/components/ui/button";
@@ -24,6 +31,8 @@ import {
   Loader2,
   Package,
   Layers,
+  OctagonX,
+  Pencil,
   RotateCcw,
   Send,
   X,
@@ -33,6 +42,7 @@ export default function AgentsPage() {
   const { toast } = useToast();
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
+  const [details, setDetails] = useState<AgentDetails>({});
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [lastKey, setLastKey] = useState<{
@@ -43,6 +53,12 @@ export default function AgentsPage() {
 
   const [permissionsOf, setPermissionsOf] = useState<Agent | null>(null);
   const closePermissions = useCallback(() => setPermissionsOf(null), []);
+
+  const { can, workspace, refresh: refreshBanner } = useAccess();
+  const [editing, setEditing] = useState<Agent | null>(null);
+  const closeDetails = useCallback(() => setEditing(null), []);
+  const [stopping, setStopping] = useState(false);
+  const closeStopping = useCallback(() => setStopping(false), []);
 
   // Vulnerability & Inventory Modal State
   const [selectedAgent, setSelectedAgent] = useState<Agent | null>(null);
@@ -72,10 +88,12 @@ export default function AgentsPage() {
       const res = (await agents.register({
         name: name.trim(),
         description: description.trim() || undefined,
+        ...details,
       })) as AgentWithKey;
       setLastKey({ name: res.name, api_key: res.api_key });
       setName("");
       setDescription("");
+      setDetails({});
       refresh();
       toast({ title: "Agent registered", description: `Agent ${res.name} created successfully`, variant: "success" });
     } catch (err) {
@@ -175,6 +193,14 @@ export default function AgentsPage() {
         title="Registered Agents & Software Inventory"
         description="Agents registered with Ed25519 identity keys, vulnerability tracking (CVE/CVSS), and containment controls."
         trailing={loading && data ? <Loader2 size={16} className="text-accent animate-spin" /> : undefined}
+        action={
+          can("soc:write") && workspace && !workspace.agents_stopped_at ? (
+            <Button variant="danger" size="sm" onClick={() => setStopping(true)}>
+              <OctagonX size={13} />
+              Stop all agents
+            </Button>
+          ) : undefined
+        }
       />
 
       {(error || loadErr) && (
@@ -203,6 +229,7 @@ export default function AgentsPage() {
             onChange={(e) => setDescription(e.target.value)}
             placeholder="Evaluates SAR filings and customer risk scores"
           />
+          <AgentDetailsFields value={details} onChange={setDetails} />
           <Button
             type="submit"
             disabled={submitting || !name.trim()}
@@ -275,13 +302,28 @@ export default function AgentsPage() {
                   key={a.id}
                   className="border-t border-hairline/60 transition-colors duration-120 hover:bg-surface-elevated"
                 >
-                  <td className="px-5 py-3.5 font-semibold text-ink-primary flex items-center gap-2">
-                    <div
-                      className={`h-2 w-2 rounded-full ${
-                        a.status === "active" ? "bg-allow" : "bg-block"
-                      }`}
-                    />
-                    <span>{a.name}</span>
+                  <td className="px-5 py-3.5">
+                    <div className="flex items-center gap-2 font-semibold text-ink-primary">
+                      <div
+                        className={`h-2 w-2 shrink-0 rounded-full ${
+                          a.status === "active" ? "bg-allow" : "bg-block"
+                        }`}
+                      />
+                      <span>{a.name}</span>
+                      {can("agents:write") && (
+                        <button
+                          onClick={() => setEditing(a)}
+                          aria-label={`Edit owner and purpose of ${a.name}`}
+                          className="rounded p-1 text-ink-muted hover:text-ink-primary hover:bg-surface-elevated"
+                        >
+                          <Pencil size={11} />
+                        </button>
+                      )}
+                    </div>
+                    <div className="mt-0.5 pl-4 text-[11.5px] text-ink-muted">
+                      {a.owner ? `Owner: ${a.owner}` : "No owner"}
+                      {a.autonomy && ` · ${AUTONOMY[a.autonomy]}`}
+                    </div>
                   </td>
                   <td className="px-5 py-3.5">
                     <Badge variant={a.status === "active" ? "allow" : "block"}>
@@ -350,6 +392,11 @@ export default function AgentsPage() {
           </table>
         )}
       </div>
+
+      {editing && <AgentDetailsDialog agent={editing} onClose={closeDetails} onSaved={refresh} />}
+      {stopping && (
+        <StopAllDialog onClose={closeStopping} onStopped={() => void refreshBanner()} />
+      )}
 
       {permissionsOf && data && (
         <PermissionsDialog

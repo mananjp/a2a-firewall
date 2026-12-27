@@ -4,6 +4,7 @@ import { useState, useCallback } from "react";
 import { usePolling } from "@/hooks/use-polling";
 import { LoadError } from "@/components/ui/load-error";
 import { scim } from "@/lib/api";
+import { apiAddress } from "@/lib/api-address";
 import type { SCIMTokenItem } from "@/lib/types";
 import { Header } from "@/components/layout/header";
 import { Card, CardHeader, CardTitle, CardContent } from "@/components/ui/card";
@@ -44,10 +45,7 @@ export default function ScimPage() {
     10000
   );
 
-  // Without an API address of its own, the dashboard's server passes /scim on
-  const scimBaseUrl = `${
-    process.env.NEXT_PUBLIC_API_URL || (typeof window !== "undefined" ? window.location.origin : "")
-  }/scim/v2`;
+  const scimBaseUrl = `${apiAddress()}/scim/v2`;
 
   async function handleGenerateToken() {
     setGenerating(true);

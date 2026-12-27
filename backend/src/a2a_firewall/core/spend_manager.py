@@ -220,5 +220,4 @@ async def record_spend_transaction(
     )
     db.add(ledger)
     await db.commit()
-    await db.refresh(ledger)
     return ledger

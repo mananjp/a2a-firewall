@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import contextlib
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -12,6 +12,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from a2a_firewall.api.deps import get_current_workspace
+from a2a_firewall.core.activity import agent_activity
 from a2a_firewall.core.audit_logger import add_audit_entry
 from a2a_firewall.db.database import get_db
 from a2a_firewall.db.models import PolicyRule, SOCAlert, Violation, Workspace
@@ -273,7 +274,7 @@ async def get_compliance_posture(
     overall_index = (
         round(sum(float(s) for s in active_scores) / len(active_scores), 1)
         if active_scores
-        else 100.0
+        else None  # nothing installed, so there is nothing to score
     )
 
     return {
@@ -293,7 +294,7 @@ async def get_compliance_timeline(
     """Return historical 30-day compliance violations and posture trendline."""
     from datetime import datetime, timedelta
 
-    now = datetime.utcnow()
+    now = datetime.now(UTC)
     res = await db.execute(
         select(Violation).where(
             Violation.workspace_id == ws.id,
@@ -321,6 +322,33 @@ async def get_compliance_timeline(
         {"date": date, "blocked": counts["blocked"], "critical": counts["critical"]}
         for date, counts in sorted(timeline_map.items())
     ]
+
+
+MAX_ACTIVITY_PERIOD = timedelta(days=92)
+
+
+@router.get("/activity")
+async def get_agent_activity(
+    start: datetime | None = Query(None, description="Default: 14 days before the end"),
+    end: datetime | None = Query(None, description="Default: now"),
+    ws: Workspace = Depends(get_current_workspace),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """What the agents did in a period, and what was or, in log-only mode, would be stopped.
+
+    Contains no message content. Times without a time zone are taken as UTC.
+    """
+
+    def utc(moment: datetime) -> datetime:
+        return moment if moment.tzinfo else moment.replace(tzinfo=UTC)
+
+    until = utc(end) if end else datetime.now(UTC)
+    since = utc(start) if start else until - timedelta(days=14)
+    if not timedelta(0) < until - since <= MAX_ACTIVITY_PERIOD:
+        raise HTTPException(
+            400, f"The start must be before the end, by {MAX_ACTIVITY_PERIOD.days} days at most."
+        )
+    return await agent_activity(db, ws, since, until)
 
 
 @router.get("/export-bundle")

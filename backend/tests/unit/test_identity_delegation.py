@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import time
+import uuid
 from dataclasses import replace
 
 import pytest
@@ -137,6 +138,23 @@ class TestIdentity:
 
         # Different workspace IDs with the same salt also differ.
         assert derive_workspace_signing_seed("ws-456") != seed_a1
+
+    def test_workspace_key_is_derived_only_once(self, monkeypatch):
+        # Every message needs it, and it takes about 50 ms
+        from a2a_firewall.core import security
+
+        derived = []
+        slow = security.hashlib.pbkdf2_hmac
+
+        def counted(*args, **kwargs):
+            derived.append(args)
+            return slow(*args, **kwargs)
+
+        monkeypatch.setattr(security.hashlib, "pbkdf2_hmac", counted)
+        workspace_id = str(uuid.uuid4())
+        first = derive_workspace_signing_seed(workspace_id)
+        assert derive_workspace_signing_seed(workspace_id) == first
+        assert len(derived) == 1
 
     def test_parse_public_key_hex_and_base64(self):
         import base64

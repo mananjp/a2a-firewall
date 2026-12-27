@@ -1,6 +1,15 @@
 "use client";
 
-import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import { useRouter } from "next/navigation";
 import { ApiError, auth, clearAuth, SIGN_IN_REFUSED, workspaces } from "@/lib/api";
 import type { Me, Workspace } from "@/lib/types";
@@ -11,6 +20,8 @@ interface AccessValue {
   workspace: Workspace | null;
   /** Why the workspace cannot be opened, if the server refused. */
   refused: string | null;
+  /** Loads the workspace again, after its settings changed. */
+  refresh: () => Promise<void>;
   /** Whether to offer something. The server checks every request again. */
   can: (permission?: string) => boolean;
 }
@@ -19,6 +30,7 @@ const AccessContext = createContext<AccessValue>({
   me: null,
   workspace: null,
   refused: null,
+  refresh: async () => {},
   can: () => true,
 });
 
@@ -32,36 +44,42 @@ export function AccessProvider({ children }: { children: ReactNode }) {
   const [workspace, setWorkspace] = useState<Workspace | null>(null);
   const [refused, setRefused] = useState<string | null>(null);
 
-  useEffect(() => {
-    let checking = false; // this request can be refused too, and must not start another check
-    async function check() {
-      if (checking) return;
-      checking = true;
-      try {
-        setWorkspace(await workspaces.me());
-      } catch (err) {
-        if (err instanceof ApiError && err.status === 401)
-          setRefused("Your sign-in has expired, or the key was replaced.");
-        if (err instanceof ApiError && err.status === 403) setRefused(err.message);
-      } finally {
-        checking = false;
-      }
+  const checking = useRef(false); // this request can be refused too, and must not start another
+  const refresh = useCallback(async () => {
+    if (checking.current) return;
+    checking.current = true;
+    try {
+      setWorkspace(await workspaces.me());
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401)
+        setRefused("Your sign-in has expired, or the key was replaced.");
+      if (err instanceof ApiError && err.status === 403) setRefused(err.message);
+    } finally {
+      checking.current = false;
     }
-    void check();
-    auth.me().then(setMe).catch(() => {}); // API keys have no account
-    window.addEventListener(SIGN_IN_REFUSED, check);
-    return () => window.removeEventListener(SIGN_IN_REFUSED, check);
   }, []);
+
+  useEffect(() => {
+    void refresh();
+    auth.me().then(setMe).catch(() => {}); // API keys have no account
+    window.addEventListener(SIGN_IN_REFUSED, refresh);
+    window.addEventListener("focus", refresh); // someone else may have stopped the agents
+    return () => {
+      window.removeEventListener(SIGN_IN_REFUSED, refresh);
+      window.removeEventListener("focus", refresh);
+    };
+  }, [refresh]);
 
   const value = useMemo<AccessValue>(
     () => ({
       me,
       workspace,
       refused,
+      refresh,
       can: (permission) =>
         !permission || (workspace?.access?.permissions.includes(permission) ?? true),
     }),
-    [me, workspace, refused]
+    [me, workspace, refused, refresh]
   );
 
   return <AccessContext.Provider value={value}>{children}</AccessContext.Provider>;

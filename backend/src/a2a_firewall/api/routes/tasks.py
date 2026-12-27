@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Iterable
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -12,6 +13,52 @@ from a2a_firewall.db.database import get_db
 from a2a_firewall.db.models import ReviewItem, Task, TraceEvent, Violation, Workspace
 
 router = APIRouter()
+
+# In the order they run. The last ones before the LLM only leave a record if they found something.
+_CHECKS = (
+    "rate_limit",
+    "identity",
+    "preflight",
+    "schema",
+    "permissions",
+    "rules",
+    "ips_signatures",
+    "pii_scan",
+    "cve_risk",
+    "groq",
+)
+
+
+def _found(check: str, attributes: dict[str, Any]) -> bool:
+    if check in ("rate_limit", "permissions"):
+        return not attributes.get("allowed", True)
+    if check == "preflight":
+        return bool(attributes.get("blocked"))
+    if check == "groq":
+        return bool(attributes.get("injection_detected") or attributes.get("hallucination_count"))
+    if check in ("identity", "schema", "rules"):
+        return bool(attributes.get("violations_count")) or attributes.get(
+            "matched_rule_action"
+        ) in ("block", "review")
+    return True
+
+
+def _steps(events: Iterable[TraceEvent]) -> list[dict[str, Any]]:
+    """What each check of a message found, as recorded. A check that is missing did not run."""
+    recorded = {e.event_name.removeprefix("firewall."): e for e in events}
+    return [
+        {
+            "check": check,
+            "duration_ms": event.duration_ms,
+            "found": _found(check, event.attributes or {}),
+            # The model's own words can quote the message; they are on the trace page
+            "attributes": {
+                k: v for k, v in (event.attributes or {}).items() if k != "rationale_excerpt"
+            },
+        }
+        for check in _CHECKS
+        if (event := recorded.get(check))
+    ]
 
 
 @router.get("")
@@ -33,56 +80,19 @@ async def list_recent_tasks(
         for v in v_result.scalars().all():
             violations_by_task.setdefault(v.task_id, []).append(v)
 
-    def _get_violating_layer(t: Task, viols: list[Violation]) -> str | None:
-        if viols:
-            v0 = viols[0]
-            vtype = (v0.violation_type or "").lower()
-            vlayer = (v0.layer or "").lower()
-            if "rate" in vtype or "rate" in vlayer:
-                return "rate"
-            if (
-                any(k in vtype for k in ("nonce", "replay", "canary", "pentest", "preflight"))
-                or "preflight" in vlayer
-            ):
-                return "preflight"
-            if "schema" in vtype or "schema" in vlayer:
-                return "schema"
-            if any(
-                k in vtype for k in ("permission", "unauthorized", "amplification", "delegation")
-            ) or any(k in vlayer for k in ("permission", "delegation")):
-                return "permission"
-            if (
-                any(k in vtype for k in ("injection", "drift", "semantic", "groq", "hallucination"))
-                or "semantic" in vlayer
-            ):
-                return "groq"
-            return vlayer or "rule"
-        if t.decision == "block":
-            reason = (t.decision_reason or "").lower()
-            if "rate" in reason:
-                return "rate"
-            if any(k in reason for k in ("preflight", "nonce", "replay", "pentest", "canary")):
-                return "preflight"
-            if "schema" in reason:
-                return "schema"
-            if any(
-                k in reason for k in ("permission", "unauthorized", "amplification", "delegation")
-            ):
-                return "permission"
-            if any(k in reason for k in ("injection", "prompt", "groq", "drift", "hallucination")):
-                return "groq"
-            if "rule" in reason or "policy" in reason or "sql" in reason:
-                return "rule"
-            if t.total_latency_ms is not None and t.total_latency_ms <= 2:
-                return "preflight"
-            return "rule"
-        return None
+    events_by_task: dict[uuid.UUID, list[TraceEvent]] = {}
+    if task_ids:
+        e_result = await db.execute(select(TraceEvent).where(TraceEvent.task_id.in_(task_ids)))
+        for e in e_result.scalars().all():
+            if e.task_id:
+                events_by_task.setdefault(e.task_id, []).append(e)
 
     return [
         {
             "id": str(t.id),
             "task_type": t.task_type,
             "decision": t.decision,
+            "would_decide": t.would_decide,
             "risk_score": t.risk_score,
             "decision_reason": t.decision_reason,
             "total_latency_ms": t.total_latency_ms,
@@ -91,7 +101,7 @@ async def list_recent_tasks(
             "depth": t.depth,
             "trace_id": t.trace_id,
             "created_at": str(t.created_at),
-            "violating_layer": _get_violating_layer(t, violations_by_task.get(t.id, [])),
+            "steps": _steps(events_by_task.get(t.id, [])),
             "violations": [
                 {
                     "layer": v.layer,
@@ -153,9 +163,14 @@ async def get_task(
     violations = viols.scalars().all()
     held = await db.execute(select(ReviewItem).where(ReviewItem.task_id == task.id))
     review = held.scalar_one_or_none()
+    events = await db.scalars(select(TraceEvent).where(TraceEvent.task_id == task.id))
     return {
         "id": str(task.id),
         "decision": task.decision,
+        "would_decide": task.would_decide,
+        "decision_reason": task.decision_reason,
+        "total_latency_ms": task.total_latency_ms,
+        "steps": _steps(events),
         "risk_score": task.risk_score,
         "groq_rationale": task.groq_rationale,
         "groq_injection_detected": task.groq_injection_detected,

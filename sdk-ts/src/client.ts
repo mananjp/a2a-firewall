@@ -185,7 +185,7 @@ export class A2AFirewall {
       declared_intent: options.declaredIntent,
       trace_id: this.ctx.trace_id,
       parent_span_id: this.ctx.span_id,
-      sdk_version: '0.5.1-ts',
+      sdk_version: '0.5.2-ts',
       depth: options.depth ?? 0,
       sender_signature: signature,
       message_hash: messageHash,
@@ -200,7 +200,7 @@ export class A2AFirewall {
     // ── OTel (auto when @opentelemetry/api installed) ──
     let span: any;
     if (_otel) {
-      const tracer = _otel.trace.getTracer('a2a-firewall-sdk', '0.5.1');
+      const tracer = _otel.trace.getTracer('a2a-firewall-sdk', '0.5.2');
       span = tracer.startSpan('firewall.inspect', {
         kind: _otel.SpanKind.CLIENT,
         attributes: { task_type: options.taskType, receiver_agent_id: options.receiverAgentId },
@@ -212,22 +212,28 @@ export class A2AFirewall {
       }
     }
 
+    const requestBody = JSON.stringify(body);
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), this.config.timeoutMs);
+    let answered = false;
 
     try {
       const res = await fetch(`${this.config.firewallUrl}/v1/firewall/inspect`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${this.config.agentApiKey}` },
-        body: JSON.stringify(body),
+        body: requestBody,
         signal: controller.signal,
       });
-
-      clearTimeout(timeout);
+      answered = true;
 
       if (!res.ok) {
-        const errBody = await res.text();
         if (span) span.setStatus({ code: 2, message: `HTTP ${res.status}` });
+        // These say that the firewall can't check anything now. Every other status is about
+        // this request, such as a wrong key, and must not go unnoticed.
+        if (this.config.failMode === 'open' && (res.status === 429 || res.status >= 500)) {
+          return this.passedUnchecked(taskId, `HTTP ${res.status}`);
+        }
+        const errBody = await res.text();
         throw new Error(`Firewall HTTP ${res.status}: ${errBody}`);
       }
 
@@ -243,6 +249,7 @@ export class A2AFirewall {
         latencyMs: data.latency_ms ?? 0,
         traceId: data.trace_id,
         evidenceId: data.evidence_id,
+        logOnly: data.log_only,
       };
 
       if (span) {
@@ -260,14 +267,14 @@ export class A2AFirewall {
 
       return fw;
     } catch (err: any) {
-      clearTimeout(timeout);
       if (span) { span.recordException(err); span.setStatus({ code: 2, message: err.message ?? String(err) }); }
-      if (err.name === 'AbortError') {
+      if (!answered || err.name === 'AbortError') { // no connection, or a timeout
         if (this.config.failMode === 'closed') throw new FirewallBlockedError(taskId, 'firewall_unreachable', 1.0, []);
-        return { taskId, decision: 'allow', allowed: true, riskScore: 0.0, violations: [], latencyMs: -1 };
+        return this.passedUnchecked(taskId, err.message ?? String(err));
       }
       throw err;
     } finally {
+      clearTimeout(timeout);
       span?.end();
     }
   }
@@ -275,6 +282,12 @@ export class A2AFirewall {
   // ---------------------------------------------------------------------------
   // Review polling
   // ---------------------------------------------------------------------------
+
+  /** The answer when the firewall can't check a message and failMode is 'open'. */
+  private passedUnchecked(taskId: string, problem: string): FirewallResponse {
+    console.warn(`[a2a-firewall] Message ${taskId} was not checked, because the firewall is unavailable (${problem})`);
+    return { taskId, decision: 'allow', allowed: true, riskScore: 0.0, violations: [], latencyMs: -1 };
+  }
 
   private async waitForReview(fw: FirewallResponse): Promise<FirewallResponse> {
     const deadline = Date.now() + this.config.reviewMaxWaitMs;
