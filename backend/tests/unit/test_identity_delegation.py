@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import json
 import time
+from dataclasses import replace
 
 import pytest
 
 from a2a_firewall.core.delegation import (
+    DelegationToken,
+    _compute_signature,
     _parse_caveats,
     attenuate_token,
     check_capability,
@@ -211,6 +214,70 @@ class TestDelegation:
         token = mint_token(self.root_key, "ws-1", "agent-1", ["max_risk=0.3"])
         with pytest.raises(ValueError, match="would widen"):
             attenuate_token(token, self.root_key, ["max_risk=0.8"])
+
+    @pytest.mark.parametrize(
+        "caveat",
+        [
+            "expires=2000000001",
+            "expires=nan",
+            "expires=soon",
+            "max_risk=0.6",
+            "max_risk=nan",
+            "max_risk=-inf",
+            "max_risk=high",
+            "task_type=payments",
+            "action=write",
+            "note=x\ntask_type=payments",
+            "note=x\x85task_type=payments",
+            "task_type:payments",
+            "=payments",
+        ],
+    )
+    def test_attenuation_refuses(self, caveat):
+        limits = ["max_risk=0.5", "task_type=research", "action=read", "expires=2000000000"]
+        token = mint_token(self.root_key, "ws-1", "agent-1", limits)
+        with pytest.raises(ValueError):
+            attenuate_token(token, self.root_key, [caveat])
+
+    def test_an_earlier_expiry_is_narrower(self):
+        token = mint_token(self.root_key, "ws-1", "agent-1", ["expires=2000000000"])
+        child = attenuate_token(token, self.root_key, ["expires=1999999999"])
+        assert child.caveats == ["expires=1999999999"]
+
+    def test_a_signature_fits_one_token_only(self):
+        token = mint_token(self.root_key, "ws-1", "agent-1", ["max_risk=0.5", "task_type=research"])
+        for divided_differently in (
+            replace(token, identifier="agent-1\nmax_risk=0.5", caveats=["task_type=research"]),
+            replace(token, caveats=["max_risk=0.5\ntask_type=research"]),
+        ):
+            result = verify_token(divided_differently, self.root_key)
+            assert (result.valid, result.reason) == (False, "malformed_token")
+        result = verify_token(replace(token, signature="\u00e9\ud800"), self.root_key)
+        assert (result.valid, result.reason) == (False, "signature_mismatch")
+
+    def test_an_expiry_that_is_not_a_date(self):
+        token = DelegationToken("ws-1", "agent-1", ["expires=nan"])
+        token.signature = _compute_signature(self.root_key, "ws-1", "agent-1", token.caveats)
+        assert verify_token(token, self.root_key).reason == "invalid_expiry"
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "",
+            "garbage",
+            "null",
+            "[]",
+            "{}",
+            '{"location": 1, "identifier": "a"}',
+            '{"location": "w", "identifier": "a", "caveats": "x=1"}',
+            '{"location": "w", "identifier": "a", "caveats": [1]}',
+            '{"location": "w", "identifier": "a", "caveats": null}',
+            pytest.param("[" * 100_000, id="nested"),
+        ],
+    )
+    def test_what_is_not_a_token(self, text):
+        with pytest.raises(ValueError, match="not a delegation token"):
+            token_from_compact(text)
 
     def test_attenuation_chain(self):
         root = mint_token(self.root_key, "ws-1", "agent-1")

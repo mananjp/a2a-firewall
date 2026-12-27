@@ -6,7 +6,11 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from a2a_firewall.core.scope import is_subset, parse_requested_scope
+from a2a_firewall.core.scope import (
+    is_subset,
+    parse_requested_limits,
+    parse_requested_scope,
+)
 from a2a_firewall.db.models import AgentPermission, ResourcePermission
 
 
@@ -32,6 +36,7 @@ async def check_permissions(
     # 1. Non-amplification (delegation non-amplification principle)
     if parent_caveats is not None:
         requested = parse_requested_scope(request_data)
+        requested |= parse_requested_limits(request_data, parent_caveats)
         if not is_subset(requested, parent_caveats):
             return {
                 "allowed": False,

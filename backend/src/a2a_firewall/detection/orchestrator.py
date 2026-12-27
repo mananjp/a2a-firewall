@@ -855,7 +855,11 @@ async def run_inspection(
     ):
         # Child delegated task: look up the root task's declared intent
         try:
-            root_row = await db.execute(select(Task).where(Task.id == uuid.UUID(root_task_id_str)))
+            root_row = await db.execute(
+                select(Task).where(
+                    Task.id == uuid.UUID(root_task_id_str), Task.workspace_id == workspace.id
+                )
+            )
             root_task = root_row.scalar_one_or_none()
             if root_task and root_task.declared_intent:
                 declared_intent = str(root_task.declared_intent)

@@ -105,8 +105,8 @@ def test_a_signed_message_may_name_its_receiver(pair: Pair) -> None:
     public = key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
     pair.http.post(
         "/v1/identity/register-identity",
-        headers=pair.team.key,
-        json={"agent_id": pair.sender["agent_id"], "public_key": public},
+        headers=bearer(pair.sender["api_key"]),
+        json={"public_key": public},
     ).raise_for_status()
 
     def signed(signed_for: str, sent_to: str) -> dict[str, Any]:

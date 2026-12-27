@@ -242,14 +242,6 @@ export interface SubscribeResponse {
   is_simulated?: boolean;
 }
 
-export interface AgentIdentity {
-  agent_id: string;
-  workspace_id: string;
-  public_key: string;
-  card: Record<string, unknown>;
-  message: string;
-}
-
 export interface DelegationToken {
   location: string;
   identifier: string;

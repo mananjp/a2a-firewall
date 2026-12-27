@@ -170,13 +170,28 @@ def _signed(mesh: dict[str, Any], key: Ed25519PrivateKey, payload: dict[str, Any
     }
 
 
+def test_everybody_can_check_the_evidence(http: httpx.Client, mesh: dict[str, Any]) -> None:
+    _inspect(http, mesh, payload={"q": "summarise"})
+    key = http.get("/v1/identity/workspace-identity", headers=_auth(mesh["ws_key"])).json()
+    evidence = http.get("/v1/evidence", headers=_auth(mesh["ws_key"])).json()
+    assert {e["signer_public_key"] for e in evidence} == {key["root_public_key"]}
+
+
 def test_signature_enforced_over_http(http: httpx.Client, mesh: dict[str, Any]) -> None:
     key = Ed25519PrivateKey.generate()
-    r = http.post(
-        "/v1/identity/register-identity",
-        headers=_auth(mesh["agent_key"]),
-        json={"public_key": key.public_key().public_bytes_raw().hex()},
-    )
+
+    def register(api_key: str, public_key: str) -> httpx.Response:
+        return http.post(
+            "/v1/identity/register-identity",
+            headers=_auth(api_key),
+            json={"public_key": public_key},
+        )
+
+    # A key can't be replaced later. The workspace key stands for its first agent elsewhere.
+    public_key = key.public_key().public_bytes_raw().hex()
+    assert register(mesh["agent_key"], public_key[:-2]).status_code == 422
+    assert register(mesh["ws_key"], public_key).status_code == 403
+    r = register(mesh["agent_key"], public_key)
     assert r.status_code == 200, r.text
 
     good = _signed(mesh, key, {"q": "summarise"})

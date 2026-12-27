@@ -18,7 +18,6 @@ import type {
   TelemetrySummary,
   DelegationChainEntry,
   DelegationToken,
-  AgentIdentity,
   TaskSchema,
   EvidenceEnvelopeSummary,
   EvidenceVerifyResult,
@@ -611,19 +610,6 @@ export const delegation = {
 };
 
 export const identity = {
-  register: (agentId: string, publicKey: string) =>
-    request<AgentIdentity>("/v1/identity/register-identity", {
-      method: "POST",
-      body: JSON.stringify({ agent_id: agentId, public_key: publicKey }),
-    }),
-  verifyCard: (agentId: string, card: Record<string, unknown>) =>
-    request<{ valid: boolean; reason: string; agent_id: string }>(
-      "/v1/identity/verify-card",
-      {
-        method: "POST",
-        body: JSON.stringify({ agent_id: agentId, card }),
-      }
-    ),
   workspaceIdentity: () =>
     request<{ workspace_id: string; root_public_key: string }>(
       "/v1/identity/workspace-identity"

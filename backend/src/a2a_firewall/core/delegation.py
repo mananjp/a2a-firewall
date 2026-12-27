@@ -16,8 +16,8 @@ Examples:
     max_depth=3
     expires=1721052000
 
-Verification: HMAC-SHA256 chain. Root key signs the location + all caveats.
-Each delegation hop appends a caveat and re-signs with the same root key.
+Verification: HMAC-SHA256. The root key signs the location, holder and all caveats.
+Only the firewall has it, so each delegation hop asks the firewall to add caveats.
 """
 
 from __future__ import annotations
@@ -25,6 +25,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import math
 import secrets
 import time
 from dataclasses import asdict, dataclass, field
@@ -69,7 +70,11 @@ class DelegationToken:
 
 
 def _compute_signature(root_key: bytes, location: str, identifier: str, caveats: list[str]) -> str:
-    """Compute HMAC-SHA256 over location + identifier + all caveats."""
+    """Compute HMAC-SHA256 over location + identifier + all caveats.
+
+    These are separated by line breaks. It only fits this one token because none of the
+    parts may contain a line break, see ``verify_token`` and ``_check_caveats``.
+    """
     msg = f"{location}\n{identifier}\n".encode() + _caveat_bytes(caveats)
     return _hmac_sha256(root_key, msg).hex()
 
@@ -92,8 +97,11 @@ def mint_token(
         location: workspace_id or firewall URL.
         agent_id: the agent receiving this token.
         initial_caveats: optional starting caveats (e.g. ["max_depth=10"]).
+
+    Raises ValueError if a caveat cannot be used.
     """
     caveats = list(initial_caveats or [])
+    _check_caveats(caveats)
     sig = _compute_signature(root_key, location, agent_id, caveats)
     return DelegationToken(location=location, identifier=agent_id, caveats=caveats, signature=sig)
 
@@ -135,10 +143,6 @@ def attenuate_token(
     for k, v in new_map.items():
         updated_caveats.append(f"{k}={v}")
 
-    for c in new_caveats:
-        if "=" not in c:
-            updated_caveats.append(c)
-
     sig = _compute_signature(root_key, token.location, token.identifier, updated_caveats)
     return DelegationToken(
         location=token.location,
@@ -148,27 +152,47 @@ def attenuate_token(
     )
 
 
+def _is_upper_limit(key: str) -> bool:
+    """Whether a smaller number means less, as in "max_risk=0.5" and "expires=1721052000"."""
+    return key == "expires" or key.startswith("max_")
+
+
+def _number(value: str) -> float | None:
+    """None for what cannot be compared, which includes "nan" and "inf"."""
+    try:
+        number = float(value)
+    except ValueError:
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _check_caveats(caveats: list[str]) -> None:
+    """Refuse caveats that do not limit anything, or could be read in two ways."""
+    for caveat in caveats:
+        if not caveat.isprintable():
+            raise ValueError("A caveat cannot contain line breaks or control characters")
+        key, equals, value = caveat.partition("=")
+        if not key.strip() or not equals:
+            raise ValueError(f"Write '{caveat}' as key=value, such as task_type=research")
+        if _is_upper_limit(key) and _number(value) is None:
+            raise ValueError(f"Caveat '{key}' needs a number, not '{value}'")
+
+
 def _validate_caveat_narrowing(existing: list[str], new: list[str]) -> None:
     """Ensure new caveats only narrow, never widen existing restrictions."""
+    _check_caveats(new)
     existing_map = _parse_caveats(existing)
-    new_map = _parse_caveats(new)
 
-    for key, new_value in new_map.items():
-        if key in existing_map:
-            old_value = existing_map[key]
-            # Numeric caveats: new must be <= old (narrowing)
-            if key.startswith("max_"):
-                try:
-                    new_val_f = float(new_value)
-                    old_val_f = float(old_value)
-                except ValueError:
-                    continue  # non-numeric, skip numeric check
-                if new_val_f > old_val_f + 1e-9:
-                    raise ValueError(f"Caveat '{key}' would widen: {new_value} > {old_value}")
-            # Equality caveats: must match exactly
-            elif key in ("workspace_id", "task_type", "receiver"):
-                if new_value != old_value:
-                    raise ValueError(f"Caveat '{key}' conflicts: '{new_value}' != '{old_value}'")
+    for key, new_value in _parse_caveats(new).items():
+        if key not in existing_map:
+            continue
+        old_value = existing_map[key]
+        if _is_upper_limit(key):
+            old_number, new_number = _number(old_value), _number(new_value)
+            if old_number is None or new_number is None or new_number > old_number + 1e-9:
+                raise ValueError(f"Caveat '{key}' would widen: {new_value} > {old_value}")
+        elif new_value != old_value:
+            raise ValueError(f"Caveat '{key}' conflicts: '{new_value}' != '{old_value}'")
 
 
 def _parse_caveats(caveats: list[str]) -> dict[str, str]:
@@ -197,29 +221,26 @@ class VerificationResult:
 def verify_token(token: DelegationToken, root_key: bytes) -> VerificationResult:
     """Verify a delegation token's signature and check expiry.
 
-    Walks the full HMAC chain — if anyone tampered with caveats or the
-    signature, verification fails.
+    If anyone changed the caveats or the signature, verification fails.
     """
+    if not all(p.isprintable() for p in (token.location, token.identifier, *token.caveats)):
+        return VerificationResult(valid=False, reason="malformed_token")
     expected_sig = _compute_signature(root_key, token.location, token.identifier, token.caveats)
-    if not hmac.compare_digest(token.signature, expected_sig):
+    if not hmac.compare_digest(token.signature.encode(errors="replace"), expected_sig.encode()):
         return VerificationResult(valid=False, reason="signature_mismatch")
 
     parsed = _parse_caveats(token.caveats)
 
     # Check expiry
     if "expires" in parsed:
-        try:
-            if time.time() > float(parsed["expires"]):
-                return VerificationResult(
-                    valid=False,
-                    reason="token_expired",
-                    expired=True,
-                    caveats=token.caveats,
-                    parsed=parsed,
-                )
-        except ValueError:
+        expires = _number(parsed["expires"])
+        if expires is None or time.time() > expires:
             return VerificationResult(
-                valid=False, reason="invalid_expiry", caveats=token.caveats, parsed=parsed
+                valid=False,
+                reason="invalid_expiry" if expires is None else "token_expired",
+                expired=expires is not None,
+                caveats=token.caveats,
+                parsed=parsed,
             )
 
     return VerificationResult(valid=True, caveats=token.caveats, parsed=parsed)
@@ -265,8 +286,15 @@ def token_to_compact(token: DelegationToken) -> str:
 
 
 def token_from_compact(data: str) -> DelegationToken:
-    """Deserialize a compact token string."""
-    return DelegationToken.from_dict(json.loads(data))
+    """Deserialize a compact token string. ValueError if it is not one."""
+    try:
+        token = DelegationToken.from_dict(json.loads(data))
+        parts = [token.location, token.identifier, token.signature, *token.caveats]
+    except (ValueError, TypeError, AttributeError, RecursionError):
+        raise ValueError("This is not a delegation token") from None
+    if not isinstance(token.caveats, list) or not all(isinstance(part, str) for part in parts):
+        raise ValueError("This is not a delegation token")
+    return token
 
 
 # ---------------------------------------------------------------------------
