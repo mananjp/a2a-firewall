@@ -186,7 +186,7 @@ export default function MemoryFirewallPage() {
       <PageHeader
         eyebrow="Runtime Safety Layer"
         title="Agent Memory & RAG Firewall"
-        description="Dedicated security control plane for vector databases, episodic memory, and retrieval pipelines — featuring write-time injection scanning, trust-tiering, and anti-poisoning."
+        description="Checks what agents want to remember, and what they look up: injected instructions and secrets are refused, personal data is blanked out."
         trailing={
           <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-accent/10 text-accent border border-accent/20">
             Active Guard
@@ -239,12 +239,14 @@ export default function MemoryFirewallPage() {
 
         <Card className="material-soft">
           <CardHeader className="flex flex-row items-center justify-between pb-2">
-            <span className="text-xs font-mono uppercase tracking-wider text-ink-muted">Trust Tiers</span>
+            <span className="text-xs font-mono uppercase tracking-wider text-ink-muted">Redacted</span>
             <Layers className="w-4 h-4 text-info" />
           </CardHeader>
           <CardContent>
-            <div className="text-2xl font-bold text-ink-primary">3 Tiers</div>
-            <p className="text-xs text-ink-muted mt-1">Verified • External • Quarantined</p>
+            <div className="text-2xl font-bold text-ink-primary">
+              {logs.filter((l) => l.action === "redacted").length}
+            </div>
+            <p className="text-xs text-ink-muted mt-1">Stored without the personal data</p>
           </CardContent>
         </Card>
       </div>

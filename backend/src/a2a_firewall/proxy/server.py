@@ -11,18 +11,14 @@ import asyncio
 import contextlib
 import json
 import logging
-import re
 import urllib.parse
 from collections.abc import Callable, Coroutine
 from typing import Any
 
 import httpx
 
+from a2a_firewall.detection.attack_patterns import find_attacks, searchable_text
 from a2a_firewall.detection.ips_signatures import SignatureEngine
-from a2a_firewall.detection.layer3_rules import (
-    INJECTION_PATTERNS,
-    SQL_INJECTION_PATTERNS,
-)
 from a2a_firewall.detection.pii_patterns import pii_matches_to_violations, scan_all_pii
 from a2a_firewall.proxy.ca import CertificateAuthority
 from a2a_firewall.proxy.normalizer import AIRequestNormalizer, NormalizedAIRequest
@@ -377,8 +373,10 @@ class A2AProxyServer:
         # Scan text for IPS signatures
         text_to_scan = req.extracted_text or json.dumps(req.payload)
         sig_engine = SignatureEngine()
-        ips_hits = sig_engine.scan(text_to_scan)
+        ips_hits = sig_engine.scan(searchable_text(text_to_scan))
         for hit in ips_hits:
+            if hit.get("severity") not in ("critical", "high"):
+                continue
             violations.append(
                 {
                     "layer": "rule",
@@ -393,30 +391,21 @@ class A2AProxyServer:
         if pii_matches:
             violations.extend(pii_matches_to_violations(pii_matches))
 
-        # Scan injection patterns
-        payload_str = (text_to_scan + " " + json.dumps(req.payload)).lower()
-        for pattern in INJECTION_PATTERNS:
-            if re.search(pattern, payload_str, re.IGNORECASE):
-                violations.append(
-                    {
-                        "layer": "rule",
-                        "violation_type": "forbidden_pattern",
-                        "severity": "high",
-                        "details": {"pattern": pattern},
-                    }
-                )
-
-        # Scan SQL injection patterns
-        for pattern, vtype, _ in SQL_INJECTION_PATTERNS:
-            if re.search(pattern, payload_str, re.IGNORECASE):
-                violations.append(
-                    {
-                        "layer": "rule",
-                        "violation_type": "sql_injection",
-                        "severity": "critical",
-                        "details": {"pattern": pattern, "subtype": vtype},
-                    }
-                )
+        # Scan for injected instructions and SQL
+        for attack in find_attacks(
+            f"{text_to_scan}\n{json.dumps(req.payload, ensure_ascii=False)}"
+        ):
+            if attack.risk < 0.8:
+                continue
+            is_sql = attack.kind == "sql_injection"
+            violations.append(
+                {
+                    "layer": "rule",
+                    "violation_type": "sql_injection" if is_sql else "forbidden_pattern",
+                    "severity": "critical" if is_sql else "high",
+                    "details": attack.details,
+                }
+            )
 
         if violations:
             return {
@@ -492,11 +481,12 @@ class A2AProxyServer:
                 )
 
                 # ---------- Response inspection (upstream → agent) ----------
-                response_decision: dict[str, Any] | None = None
-                try:
-                    from a2a_firewall.proxy.response_scanner import scan_response_body
+                from a2a_firewall.proxy.response_scanner import decode_body, scan_response_body
 
-                    response_decision = scan_response_body(resp.content)
+                response_decision: dict[str, Any] | None = None
+                text, encoding = decode_body(resp.content)
+                try:
+                    response_decision = scan_response_body(text)
                 except Exception:
                     response_decision = None
 
@@ -505,9 +495,14 @@ class A2AProxyServer:
                     await self._send_upstream_blocked_response(client_writer)
                     return
 
+                # Only a text is changed: a picture or an archive would be damaged
                 forwarded_body = resp.content
-                if response_decision and response_decision.get("redacted_body"):
-                    forwarded_body = str(response_decision["redacted_body"]).encode("utf-8")
+                redacted = (response_decision or {}).get("redacted_body")
+                is_text = encoding == "utf-8" or resp.headers.get("content-type", "").startswith(
+                    "text/"
+                )
+                if redacted and redacted != text and is_text:
+                    forwarded_body = redacted.encode(encoding)
 
                 # Return upstream response to client
                 client_writer.write(

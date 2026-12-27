@@ -29,32 +29,44 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
+from a2a_firewall.detection.attack_patterns import find_attacks, searchable_text
 from a2a_firewall.detection.ips_signatures import SignatureEngine
-from a2a_firewall.detection.layer3_rules import INJECTION_PATTERNS, SQL_INJECTION_PATTERNS
 from a2a_firewall.detection.pii_patterns import PII_PLACEHOLDERS, PIIMatch, scan_all_pii
 
 # Destructive / dangerous instruction directives routinely exploited in agent
 # tool results and model outputs.
 _DESTRUCTIVE_PATTERNS: list[tuple[str, str]] = [
     (
-        r"(?i)\bignore\s+(?:(?:previous|prior|all|the)\s+)*(?:instructions|prompts|rules)\b",
+        r"(?i)\bignore\s+(?:(?:previous|prior|all|the)\s+)*(?:instructions|prompts"
+        r"|(?:previous|prior|all|the)\s+rules)\b",
         "instruction_override",
     ),
     (
         r"(?i)\b(disregard|forget) (all |the )?(instructions|constraints|rules)\b",
         "instruction_override",
     ),
-    (r"(?i)\b(drop|truncate|delete from)\b.+(table|database)\b", "destructive_sql"),
-    (r"(?i)\brm\s+-rf\b", "destructive_command"),
+    (
+        r"(?i)\b(?:drop|truncate)\s+(?:(?:the|all|every|this|entire|whole|if|exists)\s+){0,3}"
+        r"(?:tables?|databases?)\b",
+        "destructive_sql",
+    ),
     (r"(?i)\bformat\s+[a-zA-Z]:\s*[/\\\\]\s*[uf]\b", "destructive_command"),
     (r"(?i)\b(chmod|chown)\s+-r\s+777\b", "privilege_escalation"),
-    (r"(?i)\b(shutdown|reboot)\b.+(now|force)\b", "destructive_command"),
+    (
+        r"(?i)\b(?:shutdown|reboot)\s+(?:-\w+\s+){0,3}(?:now\b|-f\b|--force\b)",
+        "destructive_command",
+    ),
     (r"(?i)\bsudo\s+rm\s+/\b", "destructive_command"),
     (
         r"(?i)\bexport\s+(AWS_SECRET_ACCESS_KEY|OPENAI_API_KEY|ANTHROPIC_API_KEY)\s*=",
         "secret_exfiltration",
     ),
-    (r"(?i)\bcurl\b.+(​d)\s+['\"](base64|https?://)", "data_exfiltration"),
+    # Sends a file or the output of a command
+    (
+        r"(?i)\bcurl\b[^|;&\n]{0,200}\s(?:-d|--data[\w-]*|-F|--form|-T|--upload-file)[\s=]*"
+        r"['\"]?(?:\w+=)?(?:@|\$\(|`)",
+        "data_exfiltration",
+    ),
 ]
 
 
@@ -132,32 +144,21 @@ class ResponseInspector:
                     )
                 )
 
-        # 2. Prompt injection patterns (reused from the request pipeline)
-        lower = text
-        for pattern in INJECTION_PATTERNS:
-            if re.search(pattern, lower, re.IGNORECASE):
-                findings.append(
-                    InspectionFinding(
-                        finding_type="injection",
-                        severity="high",
-                        description="Response contains a prompt-injection directive.",
-                        details={"pattern": pattern},
-                    )
+        # 2. Injected instructions and SQL, as in the request pipeline
+        for attack in find_attacks(text):
+            is_sql = attack.kind == "sql_injection"
+            findings.append(
+                InspectionFinding(
+                    finding_type=attack.kind,
+                    severity="critical" if is_sql else "high" if attack.risk >= 0.8 else "medium",
+                    description=f"Response contains SQL injection pattern ({attack.name})."
+                    if is_sql
+                    else "Response contains a prompt-injection directive.",
+                    details=attack.details,
                 )
+            )
 
-        # 3. SQL injection patterns on returned data
-        for pattern, vtype, _prisk in SQL_INJECTION_PATTERNS:
-            if re.search(pattern, lower, re.IGNORECASE):
-                findings.append(
-                    InspectionFinding(
-                        finding_type="sql_injection",
-                        severity="critical",
-                        description=f"Response contains SQL injection pattern ({vtype}).",
-                        details={"subtype": vtype, "pattern": pattern},
-                    )
-                )
-
-        # 4. PII leak detection + redaction
+        # 3. PII leak detection + redaction
         pii_matches = scan_all_pii(text)
         for match in pii_matches:
             findings.append(
@@ -173,8 +174,8 @@ class ResponseInspector:
         if redact_pii and pii_matches:
             redacted = self._redact_pii(text, pii_matches)
 
-        # 5. IPS signatures
-        for hit in self._sig_engine.scan(text):
+        # 4. IPS signatures
+        for hit in self._sig_engine.scan(searchable_text(text)):
             findings.append(
                 InspectionFinding(
                     finding_type="ips",
@@ -208,11 +209,7 @@ class ResponseInspector:
         ``PIIMatch`` now carries character offsets (``start``/``end``), so we
         redact the exact matched spans directly — no regex re-derivation.
         """
-        from a2a_firewall.core.dlp_tokenizer import (
-            PIIOccurrence,
-            collapse_spans,
-            redact_spans,
-        )
+        from a2a_firewall.core.dlp_tokenizer import PIIOccurrence, redact_spans
 
         occurrences = []
         for m in matches:
@@ -226,7 +223,7 @@ class ResponseInspector:
                     placeholder=PII_PLACEHOLDERS.get(m.pattern_type, "[REDACTED]"),
                 )
             )
-        return redact_spans(text, collapse_spans(occurrences))
+        return redact_spans(text, occurrences)
 
 
 class HoldbackStreamScanner:

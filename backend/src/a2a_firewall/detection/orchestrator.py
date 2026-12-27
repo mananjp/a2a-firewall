@@ -37,6 +37,7 @@ from a2a_firewall.db.models import (
     Violation,
     WorkflowInstance,
 )
+from a2a_firewall.detection.attack_patterns import searchable_text
 from a2a_firewall.detection.indicators import find_indicators
 from a2a_firewall.detection.ips_signatures import get_engine
 from a2a_firewall.detection.layer0_preflight import preflight
@@ -747,7 +748,8 @@ async def run_inspection(
 
     # ---------- Built-in signatures and the workspace's own threat indicators ----------
     ips_mode = getattr(workspace, "ips_mode", None) or settings.IPS_DEFAULT_MODE
-    ips_matches = get_engine().scan(payload_str, ips_mode=ips_mode)
+    readable_payload = searchable_text(request_data["payload"])
+    ips_matches = get_engine().scan(readable_payload, ips_mode=ips_mode)
     try:
         ips_matches += await find_indicators(db, workspace.id, request_data["payload"], ips_mode)
     except Exception:
@@ -792,7 +794,7 @@ async def run_inspection(
     try:
         from a2a_firewall.detection.pii_patterns import pii_matches_to_violations, scan_all_pii
 
-        pii_matches = scan_all_pii(payload_str)
+        pii_matches = scan_all_pii(readable_payload)
         if pii_matches:
             pii_violations = pii_matches_to_violations(pii_matches)
             violations.extend(pii_violations)

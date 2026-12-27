@@ -14,6 +14,14 @@ from typing import Any
 from a2a_firewall.core.response_inspector import InspectionResult, ResponseInspector
 
 
+def decode_body(body: bytes) -> tuple[str, str]:
+    """Return a body as text, and the encoding that turns the text back into the same bytes."""
+    try:
+        return body.decode("utf-8"), "utf-8"
+    except UnicodeDecodeError:
+        return body.decode("latin-1"), "latin-1"
+
+
 def scan_response_body(
     body: bytes | str | dict[str, Any] | list[Any],
     *,
