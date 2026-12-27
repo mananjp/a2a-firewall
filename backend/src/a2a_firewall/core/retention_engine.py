@@ -16,6 +16,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import ColumnElement, and_, delete, exists, func, or_, select, text, update
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from a2a_firewall.core.actor import FIREWALL, Actor
@@ -92,20 +93,14 @@ async def get_or_create_retention_policy(
     policy = res.scalar_one_or_none()
 
     if policy is None:
-        policy = DataRetentionPolicy(
-            workspace_id=workspace_id,
-            task_payload_days=30,
-            telemetry_days=90,
-            violations_days=180,
-            soc_alerts_days=180,
-            audit_log_days=365,
-            auto_purge_enabled=False,
-            scrub_pii_after_days=14,
-            last_purged_at=None,
+        # The defaults are in the model. Another request may do the same at this moment.
+        await db.execute(
+            insert(DataRetentionPolicy)
+            .values(workspace_id=workspace_id)
+            .on_conflict_do_nothing(index_elements=[DataRetentionPolicy.workspace_id])
         )
-        db.add(policy)
         await db.commit()
-        await db.refresh(policy)
+        policy = (await db.execute(stmt)).scalar_one()
 
     return policy
 

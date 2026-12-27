@@ -3,6 +3,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     Column,
     DateTime,
@@ -645,9 +646,9 @@ class WorkspaceSpendLimit(Base):
         nullable=False,
     )
     monthly_budget_usd: Mapped[float] = Column(Float, default=1000.0, nullable=False)  # type: ignore[assignment]
-    token_budget: Mapped[int] = Column(Integer, default=10000000, nullable=False)  # type: ignore[assignment]
+    token_budget: Mapped[int] = Column(BigInteger, default=10000000, nullable=False)  # type: ignore[assignment]
     current_spend_usd: Mapped[float] = Column(Float, default=0.0, nullable=False)  # type: ignore[assignment]
-    current_tokens: Mapped[int] = Column(Integer, default=0, nullable=False)  # type: ignore[assignment]
+    current_tokens: Mapped[int] = Column(BigInteger, default=0, nullable=False)  # type: ignore[assignment]
     hard_limit_action: Mapped[str] = Column(String, default="block", nullable=False)  # type: ignore[assignment]  # block | warn
 
     alert_threshold_pct: Mapped[float] = Column(Float, default=80.0, nullable=False)  # type: ignore[assignment]
@@ -673,9 +674,9 @@ class AgentSpendLimit(Base):
         UUID(as_uuid=True), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False
     )
     monthly_budget_usd: Mapped[float] = Column(Float, default=100.0, nullable=False)  # type: ignore[assignment]
-    token_budget: Mapped[int] = Column(Integer, default=1000000, nullable=False)  # type: ignore[assignment]
+    token_budget: Mapped[int] = Column(BigInteger, default=1000000, nullable=False)  # type: ignore[assignment]
     current_spend_usd: Mapped[float] = Column(Float, default=0.0, nullable=False)  # type: ignore[assignment]
-    current_tokens: Mapped[int] = Column(Integer, default=0, nullable=False)  # type: ignore[assignment]
+    current_tokens: Mapped[int] = Column(BigInteger, default=0, nullable=False)  # type: ignore[assignment]
     is_active: Mapped[bool] = Column(Boolean, default=True, nullable=False)  # type: ignore[assignment]
     created_at: Mapped[datetime | None] = Column(DateTime(timezone=True), default=datetime.utcnow)  # type: ignore[assignment]
     updated_at: Mapped[datetime | None] = Column(  # type: ignore[assignment]
@@ -1072,6 +1073,9 @@ class UsageMeter(Base):
     """Monthly inspection usage counter per workspace for quota enforcement."""
 
     __tablename__ = "usage_meters"
+    __table_args__ = (
+        UniqueConstraint("workspace_id", "period", name="uq_usage_meters_workspace_period"),
+    )
 
     id: Mapped[uuid.UUID] = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)  # type: ignore[assignment]
     workspace_id: Mapped[uuid.UUID] = Column(  # type: ignore[assignment]
@@ -1084,7 +1088,7 @@ class UsageMeter(Base):
     inspections_count: Mapped[int] = Column(Integer, default=0, nullable=False)  # type: ignore[assignment]
     llm_inspections_count: Mapped[int] = Column(Integer, default=0, nullable=False)  # type: ignore[assignment]
     api_calls_count: Mapped[int] = Column(Integer, default=0, nullable=False)  # type: ignore[assignment]
-    bandwidth_bytes: Mapped[int] = Column(Integer, default=0, nullable=False)  # type: ignore[assignment]
+    bandwidth_bytes: Mapped[int] = Column(BigInteger, default=0, nullable=False)  # type: ignore[assignment]
 
     # Tier limits (denormalized for fast enforcement)
     inspections_limit: Mapped[int] = Column(Integer, default=10000, nullable=False)  # type: ignore[assignment]
