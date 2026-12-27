@@ -1,6 +1,6 @@
 # n8n Integration Guide — A2A Firewall
 
-Integrate **A2A Firewall** with **n8n** (Cloud & Self-Hosted) to provide zero-trust governance, real-time prompt injection defense, bidirectional tool result sanitization, and cryptographic DLP tokenization across your automated agent workflows.
+Integrate **A2A Firewall** with **n8n** (Cloud & Self-Hosted) to provide zero-trust governance, real-time prompt injection defense, tool result sanitization, and DLP tokenization across your automated agent workflows.
 
 ---
 
@@ -56,10 +56,11 @@ For teams using **n8n Cloud** (`*.app.n8n.cloud`), follow these steps to connect
 ### Step 1: Obtain Workspace Credentials
 
 1. Open your **A2A Firewall SOC Dashboard**: [https://a2a-firewall.onrender.com](https://a2a-firewall.onrender.com).
-2. Navigate to **Identity & Keys** or **Workspace Settings**:
-   - Note your **Workspace ID** (e.g. `d45a269f-5c4c-4e90-8ad7-af0d267b6862`).
-   - Generate or copy your **API Key** (`Bearer` token).
-   - Set or identify your **Agent ID** (e.g. `424e447e-77eb-42a8-8a8f-eb1caefa2459`).
+2. On the **Agents** page, register two agents:
+   - `n8n` stands for your workflows. Its API key, which is shown once, goes into n8n.
+   - `llm` stands for the model that the prompts are for. Receivers can be given by name or by ID.
+3. Allow `n8n` to send tasks of the type `llm_call` to `llm`. Everything else stays forbidden.
+4. To restore tokenized data (**Detokenize**), n8n also needs a key from the **API Keys** page. Agent keys cannot restore data.
 
 ### Step 2: Configure in n8n Cloud (Native HTTP Request Mode)
 
@@ -68,22 +69,16 @@ For teams using **n8n Cloud** (`*.app.n8n.cloud`), follow these steps to connect
    - **Method**: `POST`
    - **URL**: `https://a2a-firewall1.onrender.com/v1/firewall/inspect`
    - **Authentication**: `Header Auth` (or specify headers directly)
-     - `Authorization`: `Bearer YOUR_A2A_API_KEY`
+     - `Authorization`: `Bearer YOUR_A2A_API_KEY` (the key of the agent `n8n`)
      - `Content-Type`: `application/json`
-   - **Body (JSON)**:
-     ```json
-     {
-       "task_id": "={{ $execution.id }}-{{ $itemIndex }}",
-       "receiver_agent_id": "YOUR_AGENT_ID",
-       "task_type": "llm_call",
-       "payload": {
-         "prompt": "={{ $json.prompt }}"
-       },
-       "metadata": {
-         "source": "n8n-cloud",
-         "workflow_id": "={{ $workflow.id }}"
-       }
-     }
+   - **Body (JSON)**, as an expression, so that quotes and line breaks in a prompt do no harm:
+     ```
+     {{ JSON.stringify({
+       receiver_agent_id: "llm",
+       task_type: "llm_call",
+       payload: { prompt: $json.prompt },
+       metadata: { source: "n8n-cloud", workflow_id: $workflow.id }
+     }) }}
      ```
 3. Add an **IF** node evaluating `{{ $json.decision }} === 'allow'`:
    - **True (Allow)**: Connect to your LLM / Tool execution node.
@@ -110,8 +105,8 @@ npm install n8n-nodes-a2a-firewall
 1. Create a new credential of type **A2A Firewall API**.
 2. Set:
    - **Firewall URL**: `https://a2a-firewall1.onrender.com` (or your internal URL)
-   - **API Key**: Your workspace or agent API key
-   - **Workspace ID**: Your workspace UUID
+   - **API Key**: The key of the agent `n8n`. A **Detokenize** node needs its own credential with a key from the **API Keys** page
+   - **Workspace ID**: Your workspace UUID, on the **n8n** page of the dashboard
 
 ---
 
@@ -141,8 +136,8 @@ The integration was verified against the live production cloud environment (`htt
 
 ### 3. Post-Execution Inspection: PII Sanitization
 - **Node**: `A2A Firewall Inspect Response`
-- **Payload**: `"Customer record found: John Doe, Email: john.doe@example.com, SSN: 123-45-6789"`
-- **Result**: Output returned through `Allow` with sensitive identifiers redacted to `[REDACTED_EMAIL]`, `[REDACTED_SSN]`.
+- **Payload**: `"Customer record found: John Doe, Email: john.doe@example.com, Phone: 555-0199"`
+- **Result**: Output returned through `Allow` with the contact data redacted to `[REDACTED:email]`, `[REDACTED:phone]`. An answer with an SSN, card, Aadhaar or bank account number takes the `Block` output.
 
 ### 4. DLP Round-Trip (Tokenize & Detokenize)
 - **Nodes**: `A2A Firewall DLP (Tokenize)` $\rightarrow$ `A2A Firewall DLP (Detokenize)`

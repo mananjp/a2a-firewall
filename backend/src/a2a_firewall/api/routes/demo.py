@@ -141,6 +141,7 @@ async def _demo_agents(db: AsyncSession, workspace: Workspace) -> list[Agent]:
 
 class DemoRunRequest(BaseModel):
     scenario: str
+    prompt: str | None = None  # what to send in the scenario "custom"
 
 
 class DemoBootstrapResponse(BaseModel):
@@ -171,6 +172,13 @@ async def demo_run(
 ) -> dict[str, Any]:
     """Run a demo scenario through the real firewall pipeline."""
     scenario = SCENARIOS.get(body.scenario)
+    if body.scenario == "custom" and body.prompt:
+        scenario = {
+            "label": "Your Own Prompt",
+            "description": "A prompt on its way from one demo agent to another.",
+            "task_type": "llm_call",
+            "payload": {"prompt": body.prompt},
+        }
     if not scenario:
         raise HTTPException(
             status_code=400,

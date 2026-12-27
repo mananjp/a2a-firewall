@@ -446,10 +446,10 @@ export const demo = {
     request<{ scenarios: Array<{ id: string; label: string; description: string }> }>(
       "/v1/demo/bootstrap"
     ),
-  run: (scenario: string) =>
+  run: (scenario: string, prompt?: string) =>
     request<DemoRunResponse>("/v1/demo/run", {
       method: "POST",
-      body: JSON.stringify({ scenario }),
+      body: JSON.stringify({ scenario, prompt }),
     }),
   delegationBootstrap: () =>
     request<{

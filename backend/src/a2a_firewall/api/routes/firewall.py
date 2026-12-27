@@ -4,7 +4,7 @@ import uuid
 from typing import Any
 
 from fastapi import APIRouter, Depends
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -18,7 +18,8 @@ router = APIRouter()
 
 
 class InspectRequest(BaseModel):
-    task_id: str
+    # Send your own to make a repeated request safe: it gets the same answer again
+    task_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
     parent_task_id: str | None = None
     root_task_id: str | None = None
     receiver_agent_id: str  # id or name of an agent in the workspace

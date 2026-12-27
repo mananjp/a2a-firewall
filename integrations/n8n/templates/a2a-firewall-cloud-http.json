@@ -20,15 +20,9 @@
               "type": "string"
             },
             {
-              "id": "workspace-id",
-              "name": "workspace_id",
-              "value": "d45a269f-5c4c-4e90-8ad7-af0d267b6862",
-              "type": "string"
-            },
-            {
-              "id": "agent-id",
-              "name": "agent_id",
-              "value": "424e447e-77eb-42a8-8a8f-eb1caefa2459",
+              "id": "receiver",
+              "name": "receiver",
+              "value": "llm",
               "type": "string"
             }
           ]
@@ -59,7 +53,7 @@
         },
         "sendBody": true,
         "specifyBody": "json",
-        "jsonBody": "={\n  \"task_id\": \"{{ $execution.id }}-{{ $itemIndex }}\",\n  \"receiver_agent_id\": \"{{ $json.agent_id }}\",\n  \"task_type\": \"llm_call\",\n  \"schema_version\": \"v1\",\n  \"payload\": {\n    \"prompt\": \"{{ $json.prompt }}\"\n  },\n  \"metadata\": {\n    \"source\": \"n8n-cloud\",\n    \"execution_id\": \"{{ $execution.id }}\"\n  }\n}"
+        "jsonBody": "={{ JSON.stringify({ receiver_agent_id: $json.receiver, task_type: 'llm_call', payload: { prompt: $json.prompt }, metadata: { source: 'n8n-cloud', execution_id: $execution.id } }) }}"
       },
       "id": "http-guard-inspect",
       "name": "A2A Firewall Pre-Execution Guard (HTTP)",
@@ -103,7 +97,7 @@
             {
               "id": "simulated-result",
               "name": "tool_output",
-              "value": "Customer query result: User Alice Smith, SSN: 123-45-6789, Email: alice@example.com, Phone: 555-0199.",
+              "value": "Customer query result: User Alice Smith, Email: alice@example.com, Phone: 555-0199.",
               "type": "string"
             }
           ]
@@ -134,7 +128,7 @@
         },
         "sendBody": true,
         "specifyBody": "json",
-        "jsonBody": "={\n  \"response_body\": \"{{ $json.tool_output }}\",\n  \"context\": \"tool_result\",\n  \"redact_pii\": true\n}"
+        "jsonBody": "={{ JSON.stringify({ response_body: $json.tool_output, context: 'tool_result', redact_pii: true }) }}"
       },
       "id": "http-sanitize-response",
       "name": "A2A Post-Execution Response Sanitizer",
@@ -155,7 +149,7 @@
             {
               "id": "incident-details",
               "name": "details",
-              "value": "Threat intercepted by A2A Firewall. Evidence: {{ $json.evidence_id }}",
+              "value": "=Threat intercepted by A2A Firewall. Evidence: {{ $json.evidence_id }}",
               "type": "string"
             }
           ]

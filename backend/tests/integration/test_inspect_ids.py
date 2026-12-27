@@ -52,6 +52,17 @@ class Pair:
             "/v1/firewall/inspect", headers=bearer(self.sender["api_key"]), json=body
         )
 
+    def send_without_id(self) -> str:
+        body = {
+            "receiver_agent_id": self.receiver["agent_id"],
+            "task_type": "research",
+            "payload": {"query": "hello"},
+        }
+        sent = self.http.post(
+            "/v1/firewall/inspect", headers=bearer(self.sender["api_key"]), json=body
+        )
+        return str(uuid.UUID(sent.json()["task_id"]))
+
 
 @pytest.fixture
 def pair(http: httpx.Client) -> Pair:
@@ -63,6 +74,11 @@ def test_a_malformed_task_id_is_explained(pair: Pair, field: str) -> None:
     r = pair.send(**{field: "step-1"})
     assert r.status_code == 422
     assert field in r.text and "must be a UUID" in r.text
+
+
+def test_the_task_id_can_be_left_out(pair: Pair) -> None:
+    ids = {pair.send(task_id=None).status_code, *(pair.send_without_id() for _ in range(2))}
+    assert len(ids) == 3 and 422 in ids
 
 
 def test_the_receiver_can_be_named(pair: Pair) -> None:
