@@ -1,26 +1,37 @@
-"""Custom Data Retention & Privacy Lifecycle Engine.
+"""Data retention.
 
-Enforces configurable data retention windows, candidate calculation, automated PII scrubbing,
-and secure pruning for tasks, telemetry, violations, and SOC alerts while preserving compliance audit floors.
+Removes what is older than a workspace's retention windows and blanks the content
+of older messages. Violations, alerts and the audit log always keep their minimum
+period, so a message that such a violation refers to keeps its record, without the
+content, until the violation expires as well.
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import uuid
-from datetime import datetime, timedelta
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import ColumnElement, and_, delete, exists, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from a2a_firewall.core.actor import FIREWALL, Actor
+from a2a_firewall.core.audit_logger import add_audit_entry
+from a2a_firewall.db.database import AsyncSessionLocal
 from a2a_firewall.db.models import (
     AuditLog,
     DataRetentionPolicy,
+    ReviewItem,
     SOCAlert,
     Task,
     TelemetryRow,
+    TraceEvent,
     Violation,
+    WorkflowInstance,
+    Workspace,
 )
 
 logger = logging.getLogger(__name__)
@@ -60,101 +71,77 @@ async def get_or_create_retention_policy(
     return policy
 
 
+@dataclass(frozen=True)
+class _Expired:
+    """What is older than each retention window: the dates, and the matching rows."""
+
+    before: dict[str, datetime]
+    rows: dict[str, tuple[Any, ColumnElement[bool]]]
+    to_blank: ColumnElement[bool]
+
+
+def _expired(workspace_id: uuid.UUID, policy: DataRetentionPolicy) -> _Expired:
+    now = datetime.now(UTC)
+    floor = MINIMUM_COMPLIANCE_DAYS
+    before = {
+        name: now - timedelta(days=days)
+        for name, days in {
+            "tasks": max(1, policy.task_payload_days),
+            "telemetry": max(1, policy.telemetry_days),
+            "violations": max(floor["violations"], policy.violations_days),
+            "soc_alerts": max(floor["soc_alerts"], policy.soc_alerts_days),
+            "audit_logs": max(floor["audit_logs"], policy.audit_log_days),
+            "content": max(1, policy.scrub_pii_after_days),
+        }.items()
+    }
+
+    def older(model: Any, name: str) -> ColumnElement[bool]:
+        return and_(model.workspace_id == workspace_id, model.created_at < before[name])
+
+    still_needed = exists().where(
+        Violation.task_id == Task.id, Violation.created_at >= before["violations"]
+    )
+    return _Expired(
+        before=before,
+        rows={
+            "telemetry": (TelemetryRow, older(TelemetryRow, "telemetry")),
+            "violations": (Violation, older(Violation, "violations")),
+            "soc_alerts": (SOCAlert, older(SOCAlert, "soc_alerts")),
+            "audit_logs": (AuditLog, older(AuditLog, "audit_logs")),
+            "tasks": (Task, and_(older(Task, "tasks"), ~still_needed)),
+        },
+        # Blanked rows have size 0. The content cannot tell: a sender could fake a marker.
+        to_blank=and_(older(Task, "content"), Task.payload_size_bytes > 0),
+    )
+
+
 async def calculate_retention_candidates(
     workspace_id: uuid.UUID,
     policy: DataRetentionPolicy,
     db: AsyncSession,
 ) -> dict[str, Any]:
-    """Calculate the number of records eligible for retention purge and PII redaction."""
-    now = datetime.utcnow()
+    """Count what a clean-up would remove or blank right now."""
+    expired = _expired(workspace_id, policy)
 
-    task_cutoff = now - timedelta(days=max(1, policy.task_payload_days))
-    telemetry_cutoff = now - timedelta(days=max(1, policy.telemetry_days))
-    violations_cutoff = now - timedelta(
-        days=max(MINIMUM_COMPLIANCE_DAYS["violations"], policy.violations_days)
-    )
-    soc_cutoff = now - timedelta(
-        days=max(MINIMUM_COMPLIANCE_DAYS["soc_alerts"], policy.soc_alerts_days)
-    )
-    audit_cutoff = now - timedelta(
-        days=max(MINIMUM_COMPLIANCE_DAYS["audit_logs"], policy.audit_log_days)
-    )
-    pii_scrub_cutoff = now - timedelta(days=max(1, policy.scrub_pii_after_days))
+    async def count(model: Any, condition: ColumnElement[bool]) -> int:
+        return await db.scalar(select(func.count(model.id)).where(condition)) or 0
 
-    # Count eligible records
-    tasks_count = (
-        await db.execute(
-            select(func.count(Task.id)).where(
-                Task.workspace_id == workspace_id, Task.created_at < task_cutoff
-            )
-        )
-    ).scalar() or 0
-
-    telemetry_count = (
-        await db.execute(
-            select(func.count(TelemetryRow.id)).where(
-                TelemetryRow.workspace_id == workspace_id,
-                TelemetryRow.created_at < telemetry_cutoff,
-            )
-        )
-    ).scalar() or 0
-
-    violations_count = (
-        await db.execute(
-            select(func.count(Violation.id)).where(
-                Violation.workspace_id == workspace_id, Violation.created_at < violations_cutoff
-            )
-        )
-    ).scalar() or 0
-
-    soc_count = (
-        await db.execute(
-            select(func.count(SOCAlert.id)).where(
-                SOCAlert.workspace_id == workspace_id, SOCAlert.created_at < soc_cutoff
-            )
-        )
-    ).scalar() or 0
-
-    audit_count = (
-        await db.execute(
-            select(func.count(AuditLog.id)).where(
-                AuditLog.workspace_id == workspace_id, AuditLog.created_at < audit_cutoff
-            )
-        )
-    ).scalar() or 0
-
-    pii_scrub_count = (
-        await db.execute(
-            select(func.count(Task.id)).where(
-                Task.workspace_id == workspace_id,
-                Task.created_at < pii_scrub_cutoff,
-                Task.created_at >= task_cutoff,
-            )
-        )
-    ).scalar() or 0
-
+    rows = {name: await count(*what) for name, what in expired.rows.items()}
+    _, gone = expired.rows["tasks"]
     return {
         "cutoffs": {
-            "task_payload_before": task_cutoff.isoformat(),
-            "telemetry_before": telemetry_cutoff.isoformat(),
-            "violations_before": violations_cutoff.isoformat(),
-            "soc_alerts_before": soc_cutoff.isoformat(),
-            "audit_logs_before": audit_cutoff.isoformat(),
-            "pii_scrub_before": pii_scrub_cutoff.isoformat(),
+            "task_payload_before": expired.before["tasks"].isoformat(),
+            "telemetry_before": expired.before["telemetry"].isoformat(),
+            "violations_before": expired.before["violations"].isoformat(),
+            "soc_alerts_before": expired.before["soc_alerts"].isoformat(),
+            "audit_logs_before": expired.before["audit_logs"].isoformat(),
+            "pii_scrub_before": expired.before["content"].isoformat(),
         },
         "candidates": {
-            "expired_tasks": tasks_count,
-            "expired_telemetry": telemetry_count,
-            "expired_violations": violations_count,
-            "expired_soc_alerts": soc_count,
-            "expired_audit_logs": audit_count,
-            "pii_scrub_eligible_tasks": pii_scrub_count,
+            **{f"expired_{name}": number for name, number in rows.items()},
+            "pii_scrub_eligible_tasks": await count(Task, and_(expired.to_blank, ~gone)),
         },
-        "total_records_eligible": tasks_count
-        + telemetry_count
-        + violations_count
-        + soc_count
-        + audit_count,
+        "total_records_eligible": sum(rows.values()),
     }
 
 
@@ -163,89 +150,148 @@ async def execute_retention_purge(
     dry_run: bool,
     db: AsyncSession,
 ) -> dict[str, Any]:
-    """Purge old records and redact personal data. The caller records it and commits."""
+    """Purge old records and blank old content. The caller records it and commits."""
     policy = await get_or_create_retention_policy(workspace_id, db)
-    candidates_info = await calculate_retention_candidates(workspace_id, policy, db)
 
     if dry_run:
         return {
             "dry_run": True,
             "workspace_id": str(workspace_id),
-            "summary": candidates_info,
+            "summary": await calculate_retention_candidates(workspace_id, policy, db),
             "purged_records": 0,
             "scrubbed_records": 0,
         }
 
-    now = datetime.utcnow()
-    task_cutoff = now - timedelta(days=max(1, policy.task_payload_days))
-    telemetry_cutoff = now - timedelta(days=max(1, policy.telemetry_days))
-    violations_cutoff = now - timedelta(
-        days=max(MINIMUM_COMPLIANCE_DAYS["violations"], policy.violations_days)
-    )
-    soc_cutoff = now - timedelta(
-        days=max(MINIMUM_COMPLIANCE_DAYS["soc_alerts"], policy.soc_alerts_days)
-    )
-    audit_cutoff = now - timedelta(
-        days=max(MINIMUM_COMPLIANCE_DAYS["audit_logs"], policy.audit_log_days)
-    )
-    pii_scrub_cutoff = now - timedelta(days=max(1, policy.scrub_pii_after_days))
+    expired = _expired(workspace_id, policy)
+    now = datetime.now(UTC)
+    removed: dict[str, int] = {}
 
-    # 1. PII Redaction on aging payloads before hard delete
+    async def remove(name: str) -> None:
+        model, condition = expired.rows[name]
+        done = await db.execute(delete(model).where(condition))
+        removed[f"{name}_purged"] = done.rowcount or 0
+
+    for name in ("telemetry", "violations", "soc_alerts", "audit_logs"):
+        await remove(name)
+
+    # What refers to a task goes before the task itself
+    gone = select(Task.id).where(expired.rows["tasks"][1]).correlate(None)
     await db.execute(
-        update(Task)
-        .where(
-            Task.workspace_id == workspace_id,
-            Task.created_at < pii_scrub_cutoff,
-            Task.created_at >= task_cutoff,
+        delete(TraceEvent).where(
+            TraceEvent.workspace_id == workspace_id,
+            or_(TraceEvent.created_at < expired.before["telemetry"], TraceEvent.task_id.in_(gone)),
         )
-        .values(payload={"_redacted": True, "_scrubbed_at": now.isoformat()})
     )
+    await db.execute(delete(ReviewItem).where(ReviewItem.task_id.in_(gone)))
+    await db.execute(
+        update(Task).where(Task.parent_task_id.in_(gone)).values(parent_task_id=None),
+        execution_options={"synchronize_session": False},
+    )
+    await remove("tasks")
 
-    # 2. Hard deletion of expired records
-    del_telemetry = await db.execute(
-        delete(TelemetryRow).where(
-            TelemetryRow.workspace_id == workspace_id, TelemetryRow.created_at < telemetry_cutoff
-        )
+    blanked = await db.execute(
+        update(Task)
+        .where(expired.to_blank)
+        .values(
+            payload={"_redacted": True, "_scrubbed_at": now.isoformat()},
+            payload_size_bytes=0,
+            # Both can quote the message
+            declared_intent=None,
+            groq_rationale=None,
+        ),
+        execution_options={"synchronize_session": False},
     )
-    del_violations = await db.execute(
-        delete(Violation).where(
-            Violation.workspace_id == workspace_id, Violation.created_at < violations_cutoff
+    # A quarantine lasts until someone releases it
+    await db.execute(
+        delete(WorkflowInstance).where(
+            WorkflowInstance.workspace_id == workspace_id,
+            ~WorkflowInstance.quarantined,
+            WorkflowInstance.updated_at < expired.before["tasks"],
+            ~exists().where(
+                Task.workspace_id == workspace_id,
+                Task.root_task_id == WorkflowInstance.root_task_id,
+            ),
         )
-    )
-    del_soc = await db.execute(
-        delete(SOCAlert).where(
-            SOCAlert.workspace_id == workspace_id, SOCAlert.created_at < soc_cutoff
-        )
-    )
-    del_audit = await db.execute(
-        delete(AuditLog).where(
-            AuditLog.workspace_id == workspace_id, AuditLog.created_at < audit_cutoff
-        )
-    )
-    del_tasks = await db.execute(
-        delete(Task).where(Task.workspace_id == workspace_id, Task.created_at < task_cutoff)
     )
 
     policy.last_purged_at = now
-
-    total_purged = (
-        (del_telemetry.rowcount or 0)
-        + (del_violations.rowcount or 0)
-        + (del_soc.rowcount or 0)
-        + (del_audit.rowcount or 0)
-        + (del_tasks.rowcount or 0)
-    )
-
     return {
         "dry_run": False,
         "workspace_id": str(workspace_id),
         "executed_at": now.isoformat(),
-        "purged_records": total_purged,
-        "breakdown": {
-            "tasks_purged": del_tasks.rowcount or 0,
-            "telemetry_purged": del_telemetry.rowcount or 0,
-            "violations_purged": del_violations.rowcount or 0,
-            "soc_alerts_purged": del_soc.rowcount or 0,
-            "audit_logs_purged": del_audit.rowcount or 0,
-        },
+        "purged_records": sum(removed.values()),
+        "scrubbed_records": blanked.rowcount or 0,
+        "breakdown": {**removed, "payloads_blanked": blanked.rowcount or 0},
     }
+
+
+def record_purge(
+    db: AsyncSession, workspace: Workspace, result: dict[str, Any], actor: Actor | None = None
+) -> None:
+    """Put a finished clean-up in the audit log."""
+    add_audit_entry(
+        db,
+        workspace,
+        "retention.purge_executed",
+        "retention",
+        description=(
+            f"Executed data retention purge: {result['purged_records']} records removed, "
+            f"content of {result['scrubbed_records']} messages blanked"
+        ),
+        diff=result["breakdown"],
+        actor=actor,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Daily clean-up, for workspaces that switched it on
+# ---------------------------------------------------------------------------
+
+FIRST_CHECK_AFTER = timedelta(minutes=5)
+CHECK_EVERY = timedelta(hours=1)
+
+
+async def purge_due_workspaces() -> int:
+    """Clean up every workspace that switched it on and was not cleaned up today."""
+    due = and_(
+        DataRetentionPolicy.auto_purge_enabled,
+        or_(
+            DataRetentionPolicy.last_purged_at.is_(None),
+            DataRetentionPolicy.last_purged_at < datetime.now(UTC) - timedelta(days=1),
+        ),
+    )
+    async with AsyncSessionLocal() as db:
+        workspace_ids = (
+            await db.scalars(select(DataRetentionPolicy.workspace_id).where(due))
+        ).all()
+    done = 0
+    for workspace_id in workspace_ids:
+        try:
+            async with AsyncSessionLocal() as db:
+                # Another server may be at it; whoever gets the lock does the work
+                mine = await db.scalar(
+                    select(DataRetentionPolicy.id)
+                    .where(DataRetentionPolicy.workspace_id == workspace_id, due)
+                    .with_for_update(skip_locked=True)
+                )
+                workspace = await db.get(Workspace, workspace_id) if mine else None
+                if workspace is None:
+                    continue
+                result = await execute_retention_purge(workspace_id, dry_run=False, db=db)
+                record_purge(db, workspace, result, actor=FIREWALL)
+                await db.commit()
+                done += 1
+        except Exception:
+            logger.exception("Daily clean-up failed for workspace %s", workspace_id)
+    return done
+
+
+async def run_daily_cleanup() -> None:
+    """Runs next to the API for as long as the server is up."""
+    await asyncio.sleep(FIRST_CHECK_AFTER.total_seconds())
+    while True:
+        try:
+            await purge_due_workspaces()
+        except Exception:
+            logger.exception("Could not look up which workspaces need a clean-up")
+        await asyncio.sleep(CHECK_EVERY.total_seconds())

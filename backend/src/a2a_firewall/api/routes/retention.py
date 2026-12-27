@@ -17,6 +17,7 @@ from a2a_firewall.core.retention_engine import (
     calculate_retention_candidates,
     execute_retention_purge,
     get_or_create_retention_policy,
+    record_purge,
 )
 from a2a_firewall.db.database import get_db
 from a2a_firewall.db.models import (
@@ -144,18 +145,8 @@ async def trigger_retention_purge(
 ) -> dict[str, Any]:
     """Execute or dry-run a data retention purge and PII sanitization."""
     result = await execute_retention_purge(ws.id, dry_run=body.dry_run, db=db)
-
     if not body.dry_run:
-        add_audit_entry(
-            db,
-            ws,
-            "retention.purge_executed",
-            "retention",
-            description=(
-                f"Executed data retention purge: {result.get('purged_records', 0)} records removed"
-            ),
-            diff=result.get("breakdown", {}),
-        )
+        record_purge(db, ws, result)
         await db.commit()
 
     return result

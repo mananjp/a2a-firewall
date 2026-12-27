@@ -207,6 +207,7 @@ class Violation(Base):
 
 class ReviewItem(Base):
     __tablename__ = "review_items"
+    __table_args__ = (Index("ix_review_items_workspace_status", "workspace_id", "status"),)
     id: Mapped[uuid.UUID] = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)  # type: ignore[assignment]
     workspace_id: Mapped[uuid.UUID] = Column(  # type: ignore[assignment]
         UUID(as_uuid=True), ForeignKey("workspaces.id"), nullable=False
@@ -227,6 +228,7 @@ class ReviewItem(Base):
 
 class TraceEvent(Base):
     __tablename__ = "trace_events"
+    __table_args__ = (Index("ix_trace_events_task_id", "task_id"),)
     id: Mapped[uuid.UUID] = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)  # type: ignore[assignment]
     workspace_id: Mapped[uuid.UUID] = Column(  # type: ignore[assignment]
         UUID(as_uuid=True), ForeignKey("workspaces.id"), nullable=False
@@ -527,6 +529,11 @@ class SOCAlert(Base):
     """SOC-facing triage object, separate from raw violations."""
 
     __tablename__ = "soc_alerts"
+    __table_args__ = (
+        Index("ix_soc_alerts_task_id", "task_id"),
+        Index("ix_soc_alerts_source_violation_id", "source_violation_id"),
+        Index("ix_soc_alerts_workspace_created", "workspace_id", "created_at"),
+    )
     id: Mapped[uuid.UUID] = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)  # type: ignore[assignment]
     workspace_id: Mapped[uuid.UUID] = Column(  # type: ignore[assignment]
         UUID(as_uuid=True), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False

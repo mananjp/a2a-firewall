@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import logging
 import os
 import socket
@@ -58,6 +60,7 @@ from a2a_firewall.core.jwt_auth import decode_access_token
 from a2a_firewall.core.network_security import check_ip_allowlist, extract_client_ip
 from a2a_firewall.core.rate_limit import check_workspace, check_workspace_async, get_backend
 from a2a_firewall.core.rate_limit import configure as configure_rate_limit
+from a2a_firewall.core.retention_engine import run_daily_cleanup
 from a2a_firewall.core.security import hash_api_key
 from a2a_firewall.core.sentry import setup_sentry
 from a2a_firewall.core.telemetry import setup_telemetry
@@ -121,7 +124,11 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
                 "Do not use these defaults in production or non-debug environments!",
                 ", ".join(insecure_defaults),
             )
+    cleanup = asyncio.create_task(run_daily_cleanup())
     yield
+    cleanup.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await cleanup
     # Clean up database connection pool on shutdown before event loop closes
     try:
         await engine.dispose()

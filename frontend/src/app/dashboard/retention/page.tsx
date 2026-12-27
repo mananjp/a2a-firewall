@@ -225,7 +225,7 @@ export default function RetentionPage() {
                   className="w-full accent-accent cursor-pointer"
                 />
                 <p className="text-[11px] text-ink-muted">
-                  Raw input task arguments and request payloads are pruned after this window.
+                  Clean-ups remove the whole record after this window, unless a violation still refers to it.
                 </p>
               </div>
 
@@ -234,7 +234,7 @@ export default function RetentionPage() {
                 <div className="flex items-center justify-between text-xs">
                   <span className="font-semibold text-ink-primary flex items-center gap-1.5">
                     <Sparkles size={14} className="text-amber-400" />
-                    Automated PII Payload Sanitization
+                    Blank Message Content
                   </span>
                   <span className="font-mono text-amber-400 font-bold">{scrubPiiDays} Days</span>
                 </div>
@@ -247,7 +247,7 @@ export default function RetentionPage() {
                   className="w-full accent-amber-400 cursor-pointer"
                 />
                 <p className="text-[11px] text-ink-muted">
-                  Redacts credit cards, Aadhaar, PAN, SSN, and emails in stored task records before full pruning.
+                  Clean-ups blank the whole content of messages older than this, so no personal data stays in them.
                 </p>
               </div>
 
@@ -315,7 +315,7 @@ export default function RetentionPage() {
                     Automatic Scheduled Daily Purge
                   </span>
                   <span className="text-[11px] text-ink-muted">
-                    Automatically prune expired records daily at 00:00 UTC.
+                    Clean up expired records once a day, without anyone having to press the button.
                   </span>
                 </div>
                 <input
@@ -410,7 +410,11 @@ export default function RetentionPage() {
                   <div className="font-bold text-ink-primary">
                     {purgeResult.dry_run ? "Dry-Run Results:" : "Purge Completed:"}
                   </div>
-                  <div>Records Purged: {purgeResult.purged_records || 0}</div>
+                  <div>
+                    {purgeResult.dry_run
+                      ? `Would remove ${purgeResult.summary?.total_records_eligible ?? 0} records and blank ${purgeResult.summary?.candidates?.pii_scrub_eligible_tasks ?? 0} messages. Nothing was changed.`
+                      : `Removed ${purgeResult.purged_records || 0} records and blanked ${purgeResult.scrubbed_records || 0} messages.`}
+                  </div>
                   {purgeResult.breakdown && (
                     <div className="text-[10px] text-ink-muted">
                       Tasks: {purgeResult.breakdown.tasks_purged}, Telemetry:{" "}
