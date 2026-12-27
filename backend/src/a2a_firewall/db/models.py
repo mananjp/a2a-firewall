@@ -23,6 +23,11 @@ from sqlalchemy.orm import Mapped
 from a2a_firewall.db.database import Base
 
 
+def _now() -> datetime:
+    """The time with its time zone: without one, the database driver takes it as local time."""
+    return datetime.now(UTC)
+
+
 class Workspace(Base):
     __tablename__ = "workspaces"
     id: Mapped[uuid.UUID] = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)  # type: ignore[assignment]
@@ -51,7 +56,13 @@ class Workspace(Base):
     ips_mode: Mapped[str | None] = Column(  # type: ignore[assignment]
         String, default="block"
     )  # monitor | block | block_and_suspend
-    created_at: Mapped[datetime | None] = Column(DateTime(timezone=True), default=datetime.utcnow)  # type: ignore[assignment]
+    # enforce | log_only: say what would be stopped, but let every message pass
+    enforcement: Mapped[str] = Column(  # type: ignore[assignment]
+        String, default="enforce", server_default="enforce", nullable=False
+    )
+    # Set while someone has stopped all agents of the workspace
+    agents_stopped_at: Mapped[datetime | None] = Column(DateTime(timezone=True), nullable=True)  # type: ignore[assignment]
+    created_at: Mapped[datetime | None] = Column(DateTime(timezone=True), default=_now)  # type: ignore[assignment]
 
 
 class Agent(Base):
@@ -65,8 +76,11 @@ class Agent(Base):
     api_key_hash: Mapped[str] = Column(String, nullable=False)  # type: ignore[assignment]
     status: Mapped[str | None] = Column(String, default="active")  # type: ignore[assignment]
     capabilities: Mapped[Any] = Column(JSONB, default=list)  # type: ignore[assignment]
+    owner: Mapped[str | None] = Column(String, nullable=True)  # type: ignore[assignment]  # the person who answers for it
+    purpose: Mapped[str | None] = Column(String, nullable=True)  # type: ignore[assignment]
+    autonomy: Mapped[str | None] = Column(String, nullable=True)  # type: ignore[assignment]  # suggests | asks_first | acts_alone
     metadata_: Mapped[Any] = Column("metadata", JSONB, default=dict)  # type: ignore[assignment]
-    created_at: Mapped[datetime | None] = Column(DateTime(timezone=True), default=datetime.utcnow)  # type: ignore[assignment]
+    created_at: Mapped[datetime | None] = Column(DateTime(timezone=True), default=_now)  # type: ignore[assignment]
 
 
 class TaskSchema(Base):
@@ -79,7 +93,7 @@ class TaskSchema(Base):
     version: Mapped[str | None] = Column(String, default="v1")  # type: ignore[assignment]
     json_schema: Mapped[Any] = Column(JSONB, nullable=False)  # type: ignore[assignment]
     is_active: Mapped[bool | None] = Column(Boolean, default=True)  # type: ignore[assignment]
-    created_at: Mapped[datetime | None] = Column(DateTime(timezone=True), default=datetime.utcnow)  # type: ignore[assignment]
+    created_at: Mapped[datetime | None] = Column(DateTime(timezone=True), default=_now)  # type: ignore[assignment]
 
 
 class AgentPermission(Base):
@@ -96,7 +110,7 @@ class AgentPermission(Base):
     )
     task_type: Mapped[str | None] = Column(String, nullable=True)  # type: ignore[assignment]
     allowed: Mapped[bool | None] = Column(Boolean, default=True)  # type: ignore[assignment]
-    created_at: Mapped[datetime | None] = Column(DateTime(timezone=True), default=datetime.utcnow)  # type: ignore[assignment]
+    created_at: Mapped[datetime | None] = Column(DateTime(timezone=True), default=_now)  # type: ignore[assignment]
 
 
 class ResourcePermission(Base):
@@ -111,7 +125,7 @@ class ResourcePermission(Base):
     resource_type: Mapped[str] = Column(String, nullable=False)  # type: ignore[assignment]
     action: Mapped[str] = Column(String, nullable=False)  # type: ignore[assignment]
     allowed: Mapped[bool | None] = Column(Boolean, default=True)  # type: ignore[assignment]
-    created_at: Mapped[datetime | None] = Column(DateTime(timezone=True), default=datetime.utcnow)  # type: ignore[assignment]
+    created_at: Mapped[datetime | None] = Column(DateTime(timezone=True), default=_now)  # type: ignore[assignment]
 
 
 class PolicyRule(Base):
@@ -137,7 +151,7 @@ class PolicyRule(Base):
     framework_tag: Mapped[str | None] = Column(  # type: ignore[assignment]
         String, nullable=True
     )  # compliance framework, e.g. "RBI", "PCI-DSS"
-    created_at: Mapped[datetime | None] = Column(DateTime(timezone=True), default=datetime.utcnow)  # type: ignore[assignment]
+    created_at: Mapped[datetime | None] = Column(DateTime(timezone=True), default=_now)  # type: ignore[assignment]
 
 
 class Task(Base):
@@ -167,6 +181,8 @@ class Task(Base):
     payload_size_bytes: Mapped[int] = Column(Integer, nullable=False)  # type: ignore[assignment]
     risk_score: Mapped[float | None] = Column(Float, default=0.0)  # type: ignore[assignment]
     decision: Mapped[str] = Column(String, nullable=False)  # type: ignore[assignment]
+    # In log-only mode: what the decision would have been. The message passed.
+    would_decide: Mapped[str | None] = Column(String, nullable=True)  # type: ignore[assignment]
     decision_reason: Mapped[str | None] = Column(Text)  # type: ignore[assignment]
     matched_rule_id: Mapped[uuid.UUID | None] = Column(  # type: ignore[assignment]
         UUID(as_uuid=True), ForeignKey("policy_rules.id"), nullable=True
@@ -187,7 +203,7 @@ class Task(Base):
     intent_drift_score: Mapped[float | None] = Column(  # type: ignore[assignment]
         Float, nullable=True
     )  # 0.0–1.0 semantic drift from root intent
-    created_at: Mapped[datetime | None] = Column(DateTime(timezone=True), default=datetime.utcnow)  # type: ignore[assignment]
+    created_at: Mapped[datetime | None] = Column(DateTime(timezone=True), default=_now)  # type: ignore[assignment]
 
 
 class Violation(Base):
@@ -204,7 +220,7 @@ class Violation(Base):
     resolved: Mapped[bool | None] = Column(Boolean, default=False)  # type: ignore[assignment]
     resolved_by: Mapped[str | None] = Column(String, nullable=True)  # type: ignore[assignment]
     resolved_at: Mapped[datetime | None] = Column(DateTime(timezone=True), nullable=True)  # type: ignore[assignment]
-    created_at: Mapped[datetime | None] = Column(DateTime(timezone=True), default=datetime.utcnow)  # type: ignore[assignment]
+    created_at: Mapped[datetime | None] = Column(DateTime(timezone=True), default=_now)  # type: ignore[assignment]
 
 
 class ReviewItem(Base):
@@ -225,7 +241,7 @@ class ReviewItem(Base):
     decided_by: Mapped[str | None] = Column(String, nullable=True)  # type: ignore[assignment]  # email or credential
     expires_at: Mapped[datetime] = Column(DateTime(timezone=True), nullable=False)  # type: ignore[assignment]
     on_expire: Mapped[str | None] = Column(String, default="block")  # type: ignore[assignment]
-    created_at: Mapped[datetime | None] = Column(DateTime(timezone=True), default=datetime.utcnow)  # type: ignore[assignment]
+    created_at: Mapped[datetime | None] = Column(DateTime(timezone=True), default=_now)  # type: ignore[assignment]
 
 
 class TraceEvent(Base):
@@ -251,7 +267,7 @@ class TraceEvent(Base):
     event_name: Mapped[str] = Column(String, nullable=False)  # type: ignore[assignment]
     attributes: Mapped[Any] = Column(JSONB, default=dict)  # type: ignore[assignment]
     duration_ms: Mapped[int | None] = Column(Integer, nullable=True)  # type: ignore[assignment]
-    created_at: Mapped[datetime | None] = Column(DateTime(timezone=True), default=datetime.utcnow)  # type: ignore[assignment]
+    created_at: Mapped[datetime | None] = Column(DateTime(timezone=True), default=_now)  # type: ignore[assignment]
 
 
 # ---------------------------------------------------------------------------
@@ -276,7 +292,7 @@ class AgentIdentity(Base):
 
     card_issued_at: Mapped[datetime] = Column(DateTime(timezone=True), nullable=False)  # type: ignore[assignment]
     card_expires_at: Mapped[datetime] = Column(DateTime(timezone=True), nullable=False)  # type: ignore[assignment]
-    created_at: Mapped[datetime | None] = Column(DateTime(timezone=True), default=datetime.utcnow)  # type: ignore[assignment]
+    created_at: Mapped[datetime | None] = Column(DateTime(timezone=True), default=_now)  # type: ignore[assignment]
 
 
 class WorkspaceIdentity(Base):
@@ -295,7 +311,7 @@ class WorkspaceIdentity(Base):
     root_hmac_key_hash: Mapped[str] = Column(  # type: ignore[assignment]
         String, nullable=False
     )  # SHA-256 of HMAC root key (for verification)
-    created_at: Mapped[datetime | None] = Column(DateTime(timezone=True), default=datetime.utcnow)  # type: ignore[assignment]
+    created_at: Mapped[datetime | None] = Column(DateTime(timezone=True), default=_now)  # type: ignore[assignment]
 
 
 class DelegationChain(Base):
@@ -325,7 +341,7 @@ class DelegationChain(Base):
     revoked_at: Mapped[datetime | None] = Column(  # type: ignore[assignment]
         DateTime(timezone=True), nullable=True
     )  # IPS: token revocation timestamp
-    created_at: Mapped[datetime | None] = Column(DateTime(timezone=True), default=datetime.utcnow)  # type: ignore[assignment]
+    created_at: Mapped[datetime | None] = Column(DateTime(timezone=True), default=_now)  # type: ignore[assignment]
 
 
 class EvidenceEnvelopeRow(Base):
@@ -347,7 +363,7 @@ class EvidenceEnvelopeRow(Base):
     signature: Mapped[str] = Column(Text, nullable=False)  # type: ignore[assignment]
     signer_public_key: Mapped[str] = Column(String, nullable=False)  # type: ignore[assignment]
     created_at: Mapped[datetime | None] = Column(  # type: ignore[assignment]
-        DateTime(timezone=True), default=datetime.utcnow, index=True
+        DateTime(timezone=True), default=_now, index=True
     )
 
 
@@ -379,10 +395,10 @@ class WorkflowInstance(Base):
     anomalies: Mapped[Any] = Column(JSONB, default=list, nullable=False)  # type: ignore[assignment]
     quarantined: Mapped[bool] = Column(Boolean, default=False, nullable=False)  # type: ignore[assignment]
     created_at: Mapped[datetime | None] = Column(  # type: ignore[assignment]
-        DateTime(timezone=True), default=datetime.utcnow
+        DateTime(timezone=True), default=_now
     )
     updated_at: Mapped[datetime | None] = Column(  # type: ignore[assignment]
-        DateTime(timezone=True), default=datetime.utcnow, onupdate=datetime.utcnow
+        DateTime(timezone=True), default=_now, onupdate=_now
     )
 
 
@@ -403,10 +419,10 @@ class MemoryEntry(Base):
     )
     metadata_: Mapped[Any] = Column("metadata", JSONB, default=dict)  # type: ignore[assignment]
     created_at: Mapped[datetime | None] = Column(  # type: ignore[assignment]
-        DateTime(timezone=True), default=datetime.utcnow
+        DateTime(timezone=True), default=_now
     )
     updated_at: Mapped[datetime | None] = Column(  # type: ignore[assignment]
-        DateTime(timezone=True), default=datetime.utcnow, onupdate=datetime.utcnow
+        DateTime(timezone=True), default=_now, onupdate=_now
     )
 
 
@@ -426,7 +442,7 @@ class MemoryInspectionLog(Base):
     blocked: Mapped[bool] = Column(Boolean, default=False, nullable=False)  # type: ignore[assignment]
     findings: Mapped[Any] = Column(JSONB, default=list, nullable=False)  # type: ignore[assignment]
     created_at: Mapped[datetime | None] = Column(  # type: ignore[assignment]
-        DateTime(timezone=True), default=datetime.utcnow, index=True
+        DateTime(timezone=True), default=_now, index=True
     )
 
 
@@ -446,7 +462,7 @@ class MemoryRetrievalLog(Base):
     matched_entry_ids: Mapped[Any] = Column(JSONB, default=list, nullable=False)  # type: ignore[assignment]
     result_count: Mapped[int] = Column(Integer, default=0, nullable=False)  # type: ignore[assignment]
     created_at: Mapped[datetime | None] = Column(  # type: ignore[assignment]
-        DateTime(timezone=True), default=datetime.utcnow, index=True
+        DateTime(timezone=True), default=_now, index=True
     )
 
 
@@ -481,8 +497,8 @@ class TelemetryRow(Base):
     message_hash: Mapped[str | None] = Column(String, nullable=True)  # type: ignore[assignment]
     chain_hash: Mapped[str | None] = Column(String, nullable=True)  # type: ignore[assignment]
     signature_valid: Mapped[bool | None] = Column(Boolean, nullable=True)  # type: ignore[assignment]
-    cipher_suite: Mapped[str | None] = Column(String, default="TLS_AES_256_GCM_SHA384")  # type: ignore[assignment]
-    key_exchange: Mapped[str | None] = Column(String, default="X25519Kyber768")  # type: ignore[assignment]
+    cipher_suite: Mapped[str | None] = Column(String, nullable=True)  # type: ignore[assignment]
+    key_exchange: Mapped[str | None] = Column(String, nullable=True)  # type: ignore[assignment]
     otel_trace_id: Mapped[str | None] = Column(String, nullable=True)  # type: ignore[assignment]
     otel_span_id: Mapped[str | None] = Column(String, nullable=True)  # type: ignore[assignment]
     latency_ms: Mapped[int | None] = Column(Integer, default=0)  # type: ignore[assignment]
@@ -491,7 +507,7 @@ class TelemetryRow(Base):
     # No longer written, as nothing reads it. Drop it once every server runs without it.
     payload_snapshot: Mapped[Any] = Column(JSONB, nullable=True)  # type: ignore[assignment]
 
-    created_at: Mapped[datetime | None] = Column(DateTime(timezone=True), default=datetime.utcnow)  # type: ignore[assignment]
+    created_at: Mapped[datetime | None] = Column(DateTime(timezone=True), default=_now)  # type: ignore[assignment]
 
 
 # ---------------------------------------------------------------------------
@@ -510,7 +526,7 @@ class CVECache(Base):
     vector_string: Mapped[str | None] = Column(String, nullable=True)  # type: ignore[assignment]
     description: Mapped[str | None] = Column(Text, nullable=True)  # type: ignore[assignment]
     published_date: Mapped[str | None] = Column(String, nullable=True)  # type: ignore[assignment]
-    fetched_at: Mapped[datetime | None] = Column(DateTime(timezone=True), default=datetime.utcnow)  # type: ignore[assignment]
+    fetched_at: Mapped[datetime | None] = Column(DateTime(timezone=True), default=_now)  # type: ignore[assignment]
 
 
 class AgentSoftwareInventory(Base):
@@ -526,7 +542,7 @@ class AgentSoftwareInventory(Base):
     cpe_string: Mapped[str | None] = Column(String, nullable=True)  # type: ignore[assignment]  # CPE 2.3 format
 
     last_scanned_at: Mapped[datetime | None] = Column(  # type: ignore[assignment]
-        DateTime(timezone=True), default=datetime.utcnow
+        DateTime(timezone=True), default=_now
     )
 
 
@@ -568,9 +584,9 @@ class SOCAlert(Base):
     title: Mapped[str] = Column(String, nullable=False, default="Security Alert")  # type: ignore[assignment]
     description: Mapped[str | None] = Column(Text, nullable=True)  # type: ignore[assignment]
     details: Mapped[Any] = Column(JSONB, default=dict)  # type: ignore[assignment]
-    created_at: Mapped[datetime | None] = Column(DateTime(timezone=True), default=datetime.utcnow)  # type: ignore[assignment]
+    created_at: Mapped[datetime | None] = Column(DateTime(timezone=True), default=_now)  # type: ignore[assignment]
     updated_at: Mapped[datetime | None] = Column(  # type: ignore[assignment]
-        DateTime(timezone=True), default=datetime.utcnow, onupdate=datetime.utcnow
+        DateTime(timezone=True), default=_now, onupdate=_now
     )
 
 
@@ -605,7 +621,7 @@ class AgentViolationCounterRow(Base):
     window_start: Mapped[datetime] = Column(DateTime(timezone=True), nullable=False)  # type: ignore[assignment]
     violation_count: Mapped[int | None] = Column(Integer, default=0)  # type: ignore[assignment]
     critical_count: Mapped[int | None] = Column(Integer, default=0)  # type: ignore[assignment]
-    updated_at: Mapped[datetime | None] = Column(DateTime(timezone=True), default=datetime.utcnow)  # type: ignore[assignment]
+    updated_at: Mapped[datetime | None] = Column(DateTime(timezone=True), default=_now)  # type: ignore[assignment]
 
 
 # ---------------------------------------------------------------------------
@@ -626,7 +642,7 @@ class ComplianceRulePack(Base):
     version: Mapped[str | None] = Column(String, default="1.0")  # type: ignore[assignment]
     rules_count: Mapped[int | None] = Column(Integer, default=0)  # type: ignore[assignment]
     is_active: Mapped[bool | None] = Column(Boolean, default=True)  # type: ignore[assignment]
-    created_at: Mapped[datetime | None] = Column(DateTime(timezone=True), default=datetime.utcnow)  # type: ignore[assignment]
+    created_at: Mapped[datetime | None] = Column(DateTime(timezone=True), default=_now)  # type: ignore[assignment]
 
 
 # ---------------------------------------------------------------------------
@@ -654,11 +670,11 @@ class WorkspaceSpendLimit(Base):
     alert_threshold_pct: Mapped[float] = Column(Float, default=80.0, nullable=False)  # type: ignore[assignment]
     reset_day_of_month: Mapped[int] = Column(Integer, default=1, nullable=False)  # type: ignore[assignment]
     last_reset_at: Mapped[datetime | None] = Column(  # type: ignore[assignment]
-        DateTime(timezone=True), default=datetime.utcnow
+        DateTime(timezone=True), default=_now
     )
-    created_at: Mapped[datetime | None] = Column(DateTime(timezone=True), default=datetime.utcnow)  # type: ignore[assignment]
+    created_at: Mapped[datetime | None] = Column(DateTime(timezone=True), default=_now)  # type: ignore[assignment]
     updated_at: Mapped[datetime | None] = Column(  # type: ignore[assignment]
-        DateTime(timezone=True), default=datetime.utcnow, onupdate=datetime.utcnow
+        DateTime(timezone=True), default=_now, onupdate=_now
     )
 
 
@@ -678,9 +694,9 @@ class AgentSpendLimit(Base):
     current_spend_usd: Mapped[float] = Column(Float, default=0.0, nullable=False)  # type: ignore[assignment]
     current_tokens: Mapped[int] = Column(BigInteger, default=0, nullable=False)  # type: ignore[assignment]
     is_active: Mapped[bool] = Column(Boolean, default=True, nullable=False)  # type: ignore[assignment]
-    created_at: Mapped[datetime | None] = Column(DateTime(timezone=True), default=datetime.utcnow)  # type: ignore[assignment]
+    created_at: Mapped[datetime | None] = Column(DateTime(timezone=True), default=_now)  # type: ignore[assignment]
     updated_at: Mapped[datetime | None] = Column(  # type: ignore[assignment]
-        DateTime(timezone=True), default=datetime.utcnow, onupdate=datetime.utcnow
+        DateTime(timezone=True), default=_now, onupdate=_now
     )
 
 
@@ -700,7 +716,7 @@ class SpendLedger(Base):
     cost_usd: Mapped[float] = Column(Float, default=0.0, nullable=False)  # type: ignore[assignment]
     model_name: Mapped[str | None] = Column(String, nullable=True)  # type: ignore[assignment]
     operation: Mapped[str] = Column(String, default="inspect", nullable=False)  # type: ignore[assignment]
-    created_at: Mapped[datetime | None] = Column(DateTime(timezone=True), default=datetime.utcnow)  # type: ignore[assignment]
+    created_at: Mapped[datetime | None] = Column(DateTime(timezone=True), default=_now)  # type: ignore[assignment]
 
 
 # ---------------------------------------------------------------------------
@@ -731,9 +747,9 @@ class WorkspaceMember(Base):
         String, nullable=True, unique=True, index=True
     )
     invite_expires_at: Mapped[datetime | None] = Column(DateTime(timezone=True), nullable=True)  # type: ignore[assignment]
-    created_at: Mapped[datetime | None] = Column(DateTime(timezone=True), default=datetime.utcnow)  # type: ignore[assignment]
+    created_at: Mapped[datetime | None] = Column(DateTime(timezone=True), default=_now)  # type: ignore[assignment]
     updated_at: Mapped[datetime | None] = Column(  # type: ignore[assignment]
-        DateTime(timezone=True), default=datetime.utcnow, onupdate=datetime.utcnow
+        DateTime(timezone=True), default=_now, onupdate=_now
     )
 
 
@@ -748,7 +764,7 @@ class CustomRole(Base):
     name: Mapped[str] = Column(String, nullable=False)  # type: ignore[assignment]
     description: Mapped[str | None] = Column(Text, nullable=True)  # type: ignore[assignment]
     permissions: Mapped[Any] = Column(JSONB, default=list, nullable=False)  # type: ignore[assignment]
-    created_at: Mapped[datetime | None] = Column(DateTime(timezone=True), default=datetime.utcnow)  # type: ignore[assignment]
+    created_at: Mapped[datetime | None] = Column(DateTime(timezone=True), default=_now)  # type: ignore[assignment]
 
 
 # ---------------------------------------------------------------------------
@@ -783,7 +799,7 @@ class AuditLog(Base):
     ip_address: Mapped[str | None] = Column(String, nullable=True)  # type: ignore[assignment]
     user_agent: Mapped[str | None] = Column(String, nullable=True)  # type: ignore[assignment]
     status: Mapped[str] = Column(String, default="success", nullable=False)  # type: ignore[assignment]
-    created_at: Mapped[datetime | None] = Column(DateTime(timezone=True), default=datetime.utcnow)  # type: ignore[assignment]
+    created_at: Mapped[datetime | None] = Column(DateTime(timezone=True), default=_now)  # type: ignore[assignment]
 
 
 # ---------------------------------------------------------------------------
@@ -811,9 +827,9 @@ class DataRetentionPolicy(Base):
     auto_purge_enabled: Mapped[bool] = Column(Boolean, default=False, nullable=False)  # type: ignore[assignment]
     scrub_pii_after_days: Mapped[int] = Column(Integer, default=14, nullable=False)  # type: ignore[assignment]
     last_purged_at: Mapped[datetime | None] = Column(DateTime(timezone=True), nullable=True)  # type: ignore[assignment]
-    created_at: Mapped[datetime | None] = Column(DateTime(timezone=True), default=datetime.utcnow)  # type: ignore[assignment]
+    created_at: Mapped[datetime | None] = Column(DateTime(timezone=True), default=_now)  # type: ignore[assignment]
     updated_at: Mapped[datetime | None] = Column(  # type: ignore[assignment]
-        DateTime(timezone=True), default=datetime.utcnow, onupdate=datetime.utcnow
+        DateTime(timezone=True), default=_now, onupdate=_now
     )
 
 
@@ -844,7 +860,7 @@ class NetworkAccessRule(Base):
     )  # all | http | grpc | websocket
     port_range: Mapped[str | None] = Column(String, nullable=True)  # type: ignore[assignment]
     is_active: Mapped[bool] = Column(Boolean, default=True, nullable=False)  # type: ignore[assignment]
-    created_at: Mapped[datetime | None] = Column(DateTime(timezone=True), default=datetime.utcnow)  # type: ignore[assignment]
+    created_at: Mapped[datetime | None] = Column(DateTime(timezone=True), default=_now)  # type: ignore[assignment]
 
 
 class IpAllowlistEntry(Base):
@@ -862,7 +878,7 @@ class IpAllowlistEntry(Base):
     is_enabled: Mapped[bool] = Column(Boolean, default=True, nullable=False)  # type: ignore[assignment]
     expires_at: Mapped[datetime | None] = Column(DateTime(timezone=True), nullable=True)  # type: ignore[assignment]
     created_by: Mapped[str | None] = Column(String, nullable=True)  # type: ignore[assignment]
-    created_at: Mapped[datetime | None] = Column(DateTime(timezone=True), default=datetime.utcnow)  # type: ignore[assignment]
+    created_at: Mapped[datetime | None] = Column(DateTime(timezone=True), default=_now)  # type: ignore[assignment]
 
 
 # ---------------------------------------------------------------------------
@@ -882,7 +898,7 @@ class SCIMToken(Base):
     name: Mapped[str] = Column(String, default="Default SCIM Token", nullable=False)  # type: ignore[assignment]
     expires_at: Mapped[datetime | None] = Column(DateTime(timezone=True), nullable=True)  # type: ignore[assignment]
     last_used_at: Mapped[datetime | None] = Column(DateTime(timezone=True), nullable=True)  # type: ignore[assignment]
-    created_at: Mapped[datetime | None] = Column(DateTime(timezone=True), default=datetime.utcnow)  # type: ignore[assignment]
+    created_at: Mapped[datetime | None] = Column(DateTime(timezone=True), default=_now)  # type: ignore[assignment]
 
 
 # ---------------------------------------------------------------------------
@@ -907,10 +923,10 @@ class DlpPolicy(Base):
     allowed_purposes: Mapped[Any] = Column(JSONB, default=list, nullable=True)  # type: ignore[assignment]
     enabled: Mapped[bool] = Column(Boolean, default=True, nullable=False)  # type: ignore[assignment]
     created_at: Mapped[datetime | None] = Column(  # type: ignore[assignment]
-        DateTime(timezone=True), default=datetime.utcnow
+        DateTime(timezone=True), default=_now
     )
     updated_at: Mapped[datetime | None] = Column(  # type: ignore[assignment]
-        DateTime(timezone=True), default=datetime.utcnow, onupdate=datetime.utcnow
+        DateTime(timezone=True), default=_now, onupdate=_now
     )
 
 
@@ -949,10 +965,10 @@ class Account(Base):
     avatar_url: Mapped[str | None] = Column(String, nullable=True)  # type: ignore[assignment]
     tier: Mapped[str] = Column(String, default="free", nullable=False)  # type: ignore[assignment]  # free | pro | team | enterprise
     created_at: Mapped[datetime | None] = Column(  # type: ignore[assignment]
-        DateTime(timezone=True), default=datetime.utcnow
+        DateTime(timezone=True), default=_now
     )
     updated_at: Mapped[datetime | None] = Column(  # type: ignore[assignment]
-        DateTime(timezone=True), default=datetime.utcnow, onupdate=datetime.utcnow
+        DateTime(timezone=True), default=_now, onupdate=_now
     )
 
 
@@ -976,7 +992,7 @@ class AccountWorkspace(Base):
     )
     role: Mapped[str] = Column(String, default="owner", nullable=False)  # type: ignore[assignment]  # owner | member (role in workspace_members)
     created_at: Mapped[datetime | None] = Column(  # type: ignore[assignment]
-        DateTime(timezone=True), default=datetime.utcnow
+        DateTime(timezone=True), default=_now
     )
 
 
@@ -1004,7 +1020,7 @@ class APIKeyRecord(Base):
     expires_at: Mapped[datetime | None] = Column(DateTime(timezone=True), nullable=True)  # type: ignore[assignment]
     is_revoked: Mapped[bool] = Column(Boolean, default=False, nullable=False)  # type: ignore[assignment]
     created_at: Mapped[datetime | None] = Column(  # type: ignore[assignment]
-        DateTime(timezone=True), default=datetime.utcnow
+        DateTime(timezone=True), default=_now
     )
 
 
@@ -1029,10 +1045,10 @@ class WorkspaceLLMConfig(Base):
     timeout_seconds: Mapped[float] = Column(Float, default=5.0, nullable=False)  # type: ignore[assignment]
     cache_enabled: Mapped[bool] = Column(Boolean, default=True, nullable=False)  # type: ignore[assignment]
     created_at: Mapped[datetime | None] = Column(  # type: ignore[assignment]
-        DateTime(timezone=True), default=datetime.utcnow
+        DateTime(timezone=True), default=_now
     )
     updated_at: Mapped[datetime | None] = Column(  # type: ignore[assignment]
-        DateTime(timezone=True), default=datetime.utcnow, onupdate=datetime.utcnow
+        DateTime(timezone=True), default=_now, onupdate=_now
     )
 
 
@@ -1062,10 +1078,10 @@ class BillingSubscription(Base):
     current_period_end: Mapped[datetime | None] = Column(DateTime(timezone=True), nullable=True)  # type: ignore[assignment]
     cancel_at_period_end: Mapped[bool] = Column(Boolean, default=False, nullable=False)  # type: ignore[assignment]
     created_at: Mapped[datetime | None] = Column(  # type: ignore[assignment]
-        DateTime(timezone=True), default=datetime.utcnow
+        DateTime(timezone=True), default=_now
     )
     updated_at: Mapped[datetime | None] = Column(  # type: ignore[assignment]
-        DateTime(timezone=True), default=datetime.utcnow, onupdate=datetime.utcnow
+        DateTime(timezone=True), default=_now, onupdate=_now
     )
 
 
@@ -1095,10 +1111,10 @@ class UsageMeter(Base):
     llm_inspections_limit: Mapped[int | None] = Column(Integer, nullable=True)  # type: ignore[assignment]
 
     created_at: Mapped[datetime | None] = Column(  # type: ignore[assignment]
-        DateTime(timezone=True), default=datetime.utcnow
+        DateTime(timezone=True), default=_now
     )
     updated_at: Mapped[datetime | None] = Column(  # type: ignore[assignment]
-        DateTime(timezone=True), default=datetime.utcnow, onupdate=datetime.utcnow
+        DateTime(timezone=True), default=_now, onupdate=_now
     )
 
 
@@ -1121,7 +1137,7 @@ class ThreatIntelCollection(Base):
     can_read: Mapped[bool] = Column(Boolean, default=True, nullable=False)  # type: ignore[assignment]
     can_write: Mapped[bool] = Column(Boolean, default=False, nullable=False)  # type: ignore[assignment]
     created_at: Mapped[datetime | None] = Column(  # type: ignore[assignment]
-        DateTime(timezone=True), default=datetime.utcnow
+        DateTime(timezone=True), default=_now
     )
 
 
@@ -1146,7 +1162,7 @@ class STIXObject(Base):
     stix_data: Mapped[Any] = Column(JSONB, nullable=False)  # type: ignore[assignment]  # Full STIX JSON object
     source: Mapped[str] = Column(String, default="internal", nullable=False)  # type: ignore[assignment]  # firewall-inspection | taxii-api | feed:<id>
     created_at: Mapped[datetime | None] = Column(  # type: ignore[assignment]
-        DateTime(timezone=True), default=datetime.utcnow, index=True
+        DateTime(timezone=True), default=_now, index=True
     )
 
 
@@ -1171,8 +1187,8 @@ class ThreatFeed(Base):
     added_after: Mapped[str | None] = Column(String, nullable=True)  # type: ignore[assignment]  # where to go on, in the feed's own time
     objects_received: Mapped[int | None] = Column(Integer, default=0)  # type: ignore[assignment]
     created_at: Mapped[datetime | None] = Column(  # type: ignore[assignment]
-        DateTime(timezone=True), default=datetime.utcnow
+        DateTime(timezone=True), default=_now
     )
     updated_at: Mapped[datetime | None] = Column(  # type: ignore[assignment]
-        DateTime(timezone=True), default=datetime.utcnow, onupdate=datetime.utcnow
+        DateTime(timezone=True), default=_now, onupdate=_now
     )

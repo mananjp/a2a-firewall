@@ -217,8 +217,8 @@ class TelemetryEvent:
     message_hash: str
     chain_hash: str
     signature_valid: bool
-    cipher_suite: str = "TLS_AES_256_GCM_SHA384"
-    key_exchange: str = "X25519Kyber768"
+    cipher_suite: str | None = None
+    key_exchange: str | None = None
     otel_trace_id: str | None = None
     otel_span_id: str | None = None
     latency_ms: int = 0

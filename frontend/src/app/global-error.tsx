@@ -1,6 +1,7 @@
 "use client";
 
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
+import { reloadOnce } from "@/lib/stale-page";
 
 /**
  * Last-resort error boundary. Catches throws in the root layout itself, which
@@ -9,13 +10,14 @@ import { useEffect } from "react";
  */
 export default function GlobalError({
   error,
-  reset,
 }: {
   error: Error & { digest?: string };
   reset: () => void;
 }) {
+  const [reloading, setReloading] = useState(true);
   useEffect(() => {
     console.error("Global render error:", error);
+    setReloading(reloadOnce());
   }, [error]);
 
   return (
@@ -33,8 +35,21 @@ export default function GlobalError({
           color: "#e5e5e5",
         }}
       >
-        <div style={{ maxWidth: "32rem", textAlign: "center" }}>
-          <h1 style={{ fontSize: "1rem", textTransform: "uppercase", letterSpacing: "0.08em" }}>
+        <div
+          style={{
+            maxWidth: "32rem",
+            textAlign: "center",
+            visibility: reloading ? "hidden" : "visible",
+          }}
+        >
+          <h1
+            style={{
+              fontSize: "1rem",
+              textTransform: "uppercase",
+              letterSpacing: "0.08em",
+              color: "#e5e5e5",
+            }}
+          >
             Application error
           </h1>
           <p style={{ fontSize: "0.75rem", lineHeight: 1.6, opacity: 0.7, marginTop: "0.75rem" }}>
@@ -57,7 +72,7 @@ export default function GlobalError({
             {error.digest ? `\nDigest: ${error.digest}` : ""}
           </pre>
           <button
-            onClick={reset}
+            onClick={() => window.location.reload()}
             style={{
               marginTop: "1rem",
               padding: "0.5rem 1rem",

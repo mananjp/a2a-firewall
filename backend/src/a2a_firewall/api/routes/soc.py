@@ -7,7 +7,7 @@ import json
 import logging
 import uuid
 from collections.abc import AsyncIterator
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -304,7 +304,7 @@ async def soc_alerts_stream(
     """
     from a2a_firewall.db.database import AsyncSessionLocal
 
-    last_check = datetime.utcnow()
+    last_check = datetime.now(UTC)
 
     async def event_generator() -> AsyncIterator[str]:
         nonlocal last_check
@@ -325,7 +325,7 @@ async def soc_alerts_stream(
                     new_alerts = result.scalars().all()
 
                     if new_alerts:
-                        last_check = datetime.utcnow()
+                        last_check = new_alerts[-1].created_at
                         for alert in new_alerts:
                             data = json.dumps(
                                 {

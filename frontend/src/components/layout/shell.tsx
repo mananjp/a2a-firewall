@@ -6,6 +6,7 @@ import { Lock } from "lucide-react";
 import { AccessGate, AccessProvider, useAccess } from "@/components/access";
 import { EmptyState } from "@/components/ui/empty-state";
 import { pagePermission, Sidebar } from "./sidebar";
+import { ModeBanner } from "./mode-banner";
 import { SetPasswordBanner } from "./set-password-banner";
 
 /** Says so when someone's role does not cover a page, instead of showing a page full of errors. */
@@ -29,6 +30,7 @@ export function Shell({ children }: { children: ReactNode }) {
         <main className="md:ml-[240px] min-h-screen min-w-0">
           <div className="mx-auto max-w-[1340px] px-4 sm:px-8 py-8">
             <AccessGate>
+              <ModeBanner />
               <SetPasswordBanner />
               <RoleGate>{children}</RoleGate>
             </AccessGate>

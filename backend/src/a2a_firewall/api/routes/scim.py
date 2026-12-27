@@ -9,7 +9,7 @@ from __future__ import annotations
 import re
 import secrets
 import uuid
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
@@ -82,7 +82,7 @@ async def get_scim_workspace(
         ws_res = await db.execute(select(Workspace).where(Workspace.id == scim_tok.workspace_id))
         ws = ws_res.scalar_one_or_none()
         if ws:
-            scim_tok.last_used_at = datetime.utcnow()
+            scim_tok.last_used_at = datetime.now(UTC)
             await db.commit()
             return ws
 
@@ -259,7 +259,7 @@ async def create_scim_user(
         m.is_active = active
         m.scim_external_id = ext_id
         m.role = role
-        m.updated_at = datetime.utcnow()
+        m.updated_at = datetime.now(UTC)
     else:
         m = WorkspaceMember(
             workspace_id=ws.id,
@@ -357,7 +357,7 @@ async def patch_scim_user(
             m.name = value["displayName"]
         m.role = _first_value(value.get("roles")) or m.role
 
-    m.updated_at = datetime.utcnow()
+    m.updated_at = datetime.now(UTC)
     add_audit_entry(
         db,
         ws,

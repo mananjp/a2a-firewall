@@ -97,7 +97,7 @@ export default function EvidencePage() {
       <PageHeader
         eyebrow="Cryptographic Governance"
         title="Decision Evidence Envelopes"
-        description="Machine-verifiable Ed25519 signed decision bundles containing policy versions, detector fingerprints, input SHA-256 hashes, and offline audit replay."
+        description="A signed record of each decision: a hash of the message, what was found, and the version of the policies."
         trailing={
           <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-accent/10 text-accent border border-accent/20">
             v1.2 Signed
@@ -112,15 +112,15 @@ export default function EvidencePage() {
       />
 
       {/* Top Metric Cards */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
         <Card className="material-soft">
           <CardHeader className="flex flex-row items-center justify-between pb-2">
-            <span className="text-xs font-mono uppercase tracking-wider text-ink-muted">Envelopes Signed</span>
+            <span className="text-xs font-mono uppercase tracking-wider text-ink-muted">Records shown</span>
             <FileCheck className="w-4 h-4 text-accent" />
           </CardHeader>
           <CardContent>
             <div className="text-2xl font-bold text-ink-primary">{envelopes.length}</div>
-            <p className="text-xs text-ink-muted mt-1">Tamper-evident SHA-256 chain</p>
+            <p className="text-xs text-ink-muted mt-1">The newest decisions, each signed on its own</p>
           </CardContent>
         </Card>
 
@@ -131,29 +131,18 @@ export default function EvidencePage() {
           </CardHeader>
           <CardContent>
             <div className="text-2xl font-bold text-allow">Ed25519</div>
-            <p className="text-xs text-ink-muted mt-1">Root CA Workspace Key</p>
+            <p className="text-xs text-ink-muted mt-1">One key for each workspace</p>
           </CardContent>
         </Card>
 
         <Card className="material-soft">
           <CardHeader className="flex flex-row items-center justify-between pb-2">
-            <span className="text-xs font-mono uppercase tracking-wider text-ink-muted">Verification Mode</span>
+            <span className="text-xs font-mono uppercase tracking-wider text-ink-muted">Anyone can check</span>
             <Layers className="w-4 h-4 text-info" />
           </CardHeader>
           <CardContent>
-            <div className="text-2xl font-bold text-ink-primary">Offline / Zero-Trust</div>
-            <p className="text-xs text-ink-muted mt-1">Independent CLI & SDK verification</p>
-          </CardContent>
-        </Card>
-
-        <Card className="material-soft">
-          <CardHeader className="flex flex-row items-center justify-between pb-2">
-            <span className="text-xs font-mono uppercase tracking-wider text-ink-muted">Audit Reproducibility</span>
-            <Sparkles className="w-4 h-4 text-accent" />
-          </CardHeader>
-          <CardContent>
-            <div className="text-2xl font-bold text-ink-primary">100% Deterministic</div>
-            <p className="text-xs text-ink-muted mt-1">Pinned policy & detector replay</p>
+            <div className="text-2xl font-bold text-ink-primary">With the public key</div>
+            <p className="text-xs text-ink-muted mt-1">It is on the Identity & Keys page</p>
           </CardContent>
         </Card>
       </div>

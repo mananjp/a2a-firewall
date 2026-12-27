@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -47,7 +47,7 @@ class FakeDelegationChain:
     delegation_token: str = "token"
     signature_valid: bool = True
     chain_hash: str = "abc123hash"
-    created_at: datetime = field(default_factory=datetime.utcnow)
+    created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
 
 
 class FakeQueryResult:

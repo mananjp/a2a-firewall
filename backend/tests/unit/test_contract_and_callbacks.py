@@ -150,6 +150,7 @@ class TestReplayAndSecurityChecks:
         cached = MagicMock()
         cached.id = task_id
         cached.decision = "allow"
+        cached.would_decide = None
         cached.risk_score = 0.1
         cached.decision_reason = "rule_passed"
 
@@ -176,6 +177,7 @@ class TestReviewCallback:
         ws_id = uuid.uuid4()
         ws = MagicMock(spec=Workspace)
         ws.id = ws_id
+        ws.agents_stopped_at = None
 
         review_item = MagicMock(spec=ReviewItem)
         review_item.workspace_id = ws_id
@@ -220,6 +222,7 @@ class TestReviewCallback:
         ws_id = uuid.uuid4()
         ws = MagicMock(spec=Workspace)
         ws.id = ws_id
+        ws.agents_stopped_at = None
 
         unsafe_urls = [
             "http://127.0.0.1:8000/internal",
@@ -332,6 +335,7 @@ class TestReviewCallback:
         ws_id = uuid.uuid4()
         ws = MagicMock(spec=Workspace)
         ws.id = ws_id
+        ws.agents_stopped_at = None
         ws.block_threshold = 0.8
         ws.review_threshold = 0.5
         ws.default_deny = False

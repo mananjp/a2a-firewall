@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -121,7 +121,7 @@ async def update_retention_policy(
     if body.scrub_pii_after_days is not None:
         policy.scrub_pii_after_days = body.scrub_pii_after_days
 
-    policy.updated_at = datetime.utcnow()
+    policy.updated_at = datetime.now(UTC)
     add_audit_entry(
         db,
         ws,

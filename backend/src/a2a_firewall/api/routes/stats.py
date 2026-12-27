@@ -27,6 +27,11 @@ async def overview(
         .where(Task.workspace_id == ws.id, Task.decision == "block")
     )
     blocked = blocked_r.scalar_one()
+    would_stop = await db.scalar(
+        select(func.count())
+        .select_from(Task)
+        .where(Task.workspace_id == ws.id, Task.would_decide.in_(("block", "review")))
+    )
     groq_r = await db.execute(
         select(func.count())
         .select_from(Task)
@@ -41,6 +46,8 @@ async def overview(
         "total_tasks": total,
         "blocked": blocked,
         "blocked_pct": round(blocked / total * 100, 1) if total else 0,
+        # Passed in log-only mode, but would have been blocked or held
+        "would_stop": would_stop,
         "groq_calls_today": groq_calls,
         "avg_latency_ms": round(avg_lat or 0, 1),
     }

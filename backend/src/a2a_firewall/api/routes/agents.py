@@ -1,15 +1,16 @@
 from __future__ import annotations
 
 import uuid
-from typing import Any
+from datetime import UTC, datetime
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from a2a_firewall.api.deps import get_current_agent, get_current_workspace
-from a2a_firewall.core.audit_logger import add_audit_entry
+from a2a_firewall.core.audit_logger import add_audit_entry, changes
 from a2a_firewall.core.security import generate_api_key
 from a2a_firewall.core.workflow_quarantine import as_uuid
 from a2a_firewall.db.database import get_db
@@ -30,10 +31,34 @@ async def _find_agent(agent_id: str, ws: Workspace, db: AsyncSession) -> Agent:
     return agent
 
 
+Text = Annotated[str, Field(max_length=300)]
+# Whether it only suggests, acts after a person agreed, or acts on its own
+Autonomy = Literal["suggests", "asks_first", "acts_alone"]
+
+
 class AgentCreate(BaseModel):
     name: str
     description: str | None = None
     capabilities: list[str] = []
+    owner: Text | None = None
+    purpose: Text | None = None
+    autonomy: Autonomy | None = None
+
+
+class AgentUpdate(BaseModel):
+    description: str | None = None
+    owner: Text | None = None
+    purpose: Text | None = None
+    autonomy: Autonomy | None = None
+
+
+def _described(agent: Agent) -> dict[str, Any]:
+    return {
+        "description": agent.description,
+        "owner": agent.owner,
+        "purpose": agent.purpose,
+        "autonomy": agent.autonomy,
+    }
 
 
 @router.post("")
@@ -49,6 +74,9 @@ async def register_agent(
         description=body.description,
         api_key_hash=key_hash,
         capabilities=body.capabilities,
+        owner=body.owner,
+        purpose=body.purpose,
+        autonomy=body.autonomy,
     )
     db.add(agent)
     await db.flush()
@@ -88,10 +116,37 @@ async def get_agent(
     return {
         "id": str(agent.id),
         "name": agent.name,
-        "description": agent.description,
+        **_described(agent),
         "status": agent.status,
         "capabilities": agent.capabilities,
     }
+
+
+@router.patch("/{agent_id}")
+async def update_agent(
+    agent_id: str,
+    body: AgentUpdate,
+    ws: Workspace = Depends(get_current_workspace),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Change what an agent is for and who answers for it. Fields that are not sent stay."""
+    agent = await _find_agent(agent_id, ws, db)
+    before = _described(agent)
+    for field, value in body.model_dump(exclude_unset=True).items():
+        setattr(agent, field, value or None)
+    diff = changes(before, _described(agent))
+    if diff:
+        add_audit_entry(
+            db,
+            ws,
+            "agent.updated",
+            "agent",
+            agent.id,
+            f"Changed the {', '.join(diff['after'])} of agent '{agent.name}'",
+            diff,
+        )
+    await db.commit()
+    return {"id": str(agent.id), "name": agent.name, **_described(agent)}
 
 
 class PermissionCreate(BaseModel):
@@ -211,6 +266,44 @@ async def delete_permission(
     return {"deleted": permission_id}
 
 
+class StopAll(BaseModel):
+    reason: Text = ""
+
+
+@router.post("/stop-all")
+async def stop_all_agents(
+    body: StopAll,
+    ws: Workspace = Depends(get_current_workspace),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Refuse every message from now on, also in log-only mode, until someone resumes."""
+    if ws.agents_stopped_at is None:
+        ws.agents_stopped_at = datetime.now(UTC)
+        add_audit_entry(
+            db,
+            ws,
+            "agents.stopped",
+            "workspace",
+            ws.id,
+            f"Stopped all agents{': ' + body.reason if body.reason else ''}",
+        )
+        await db.commit()
+    return {"agents_stopped_at": ws.agents_stopped_at.isoformat()}
+
+
+@router.post("/resume-all")
+async def resume_all_agents(
+    ws: Workspace = Depends(get_current_workspace),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Undo stop-all. Agents that were suspended one by one stay suspended."""
+    if ws.agents_stopped_at is not None:
+        ws.agents_stopped_at = None
+        add_audit_entry(db, ws, "agents.resumed", "workspace", ws.id, "Resumed all agents")
+        await db.commit()
+    return {"agents_stopped_at": None}
+
+
 @router.post("/{agent_id}/suspend")
 async def suspend_agent(
     agent_id: str,
@@ -269,7 +362,7 @@ async def list_agents(
         {
             "id": str(a.id),
             "name": a.name,
-            "description": a.description,
+            **_described(a),
             "status": a.status,
             "capabilities": a.capabilities,
         }
@@ -321,7 +414,7 @@ async def update_inventory(
                 component_name=item.component_name,
                 component_version=item.component_version,
                 cpe_string=item.cpe_string,
-                last_scanned_at=datetime.utcnow(),
+                last_scanned_at=datetime.now(UTC),
             )
         )
 

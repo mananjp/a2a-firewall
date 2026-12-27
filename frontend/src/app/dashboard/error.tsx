@@ -1,10 +1,11 @@
 "use client";
 
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { AlertTriangle, RotateCcw, ShieldAlert } from "lucide-react";
+import { reloadOnce } from "@/lib/stale-page";
 
 /**
  * Route-level error boundary for the dashboard segment.
@@ -20,11 +21,14 @@ export default function DashboardError({
   error: Error & { digest?: string };
   reset: () => void;
 }) {
+  const [reloading, setReloading] = useState(true);
   useEffect(() => {
     console.error("Dashboard render error:", error);
+    setReloading(reloadOnce());
   }, [error]);
 
   const router = useRouter();
+  if (reloading) return null;
 
   return (
     <div className="flex items-center justify-center min-h-[60vh] p-6">

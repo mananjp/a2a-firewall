@@ -53,6 +53,8 @@ from a2a_firewall.detection.layer5_decision import make_decision
 
 logger = logging.getLogger(__name__)
 
+ALL_AGENTS_STOPPED = "all_agents_stopped"
+
 # Blocks that no policy rule or LLM verdict may override.
 _HARD_BLOCK_VIOLATIONS = frozenset(
     {
@@ -62,13 +64,93 @@ _HARD_BLOCK_VIOLATIONS = frozenset(
         "invalid_delegation_token",
         "delegation_token_parse_error",
         WORKFLOW_QUARANTINED,
+        ALL_AGENTS_STOPPED,
     }
 )
 
 # "Not fully inspected" markers. They hold a message for review but are not
 # evidence of an attack, so they are kept out of the threat-intel feed.
 _COVERAGE_GAPS = frozenset({"semantic_layer_unavailable", "partial_inspection"})
-_NOT_THREATS = _COVERAGE_GAPS | {WORKFLOW_QUARANTINED}
+_NOT_THREATS = _COVERAGE_GAPS | {WORKFLOW_QUARANTINED, ALL_AGENTS_STOPPED}
+
+
+async def _stopped_by_people(
+    request_data: dict[str, Any], workspace: Any, db: AsyncSession
+) -> list[dict[str, Any]]:
+    """Whether someone stopped all agents, or quarantined the workflow of this message."""
+    stops: list[dict[str, Any]] = []
+    if isinstance(getattr(workspace, "agents_stopped_at", None), datetime):
+        stops.append(
+            {
+                "layer": "policy",
+                "violation_type": ALL_AGENTS_STOPPED,
+                "severity": "high",
+                "details": {
+                    "hint": "Someone stopped all agents of this workspace. Their messages are "
+                    "refused until someone resumes them on the Agents page.",
+                },
+            }
+        )
+    quarantined = await find_quarantine(
+        db,
+        workspace.id,
+        root_task_id=as_uuid(request_data.get("root_task_id") or request_data.get("task_id")),
+        task_ids=(
+            as_uuid(request_data.get("task_id")),
+            as_uuid(request_data.get("parent_task_id")),
+        ),
+    )
+    if quarantined:
+        stops.append(
+            {
+                "layer": "policy",
+                "violation_type": WORKFLOW_QUARANTINED,
+                "severity": "high",
+                "details": {
+                    "root_task_id": str(quarantined),
+                    "hint": "This workflow is quarantined. Its messages are refused until "
+                    "someone releases it on the Workflows page.",
+                },
+            }
+        )
+    return stops
+
+
+async def _check_stops(
+    request_data: dict[str, Any], sender: Any, workspace: Any, db: AsyncSession
+) -> list[dict[str, Any]]:
+    """Look up what people stopped, and note whether the firewall only logs this message.
+
+    In log-only mode the firewall stops nothing itself. What people stopped stays stopped.
+    """
+    stops = await _stopped_by_people(request_data, workspace, db)
+    request_data["_log_only"] = (
+        getattr(workspace, "enforcement", None) == "log_only"
+        and not stops
+        and sender.status != "suspended"
+    )
+    return stops
+
+
+def _outcome(req: dict[str, Any], decision: str) -> dict[str, Any]:
+    """What to store about a decision. In log-only mode the message passes all the same."""
+    if not req.get("_log_only"):
+        return {"decision": decision}
+    return {"decision": "allow", "would_decide": decision}
+
+
+def _answer(req: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
+    """What the sender is told. In log-only mode: go ahead, and what would have happened."""
+    if not req.get("_log_only"):
+        return result
+    return {
+        **result,
+        "decision": "allow",
+        "allowed_to_proceed": True,
+        "review_token": None,
+        "block_reason": None,
+        "log_only": {"decision": result["decision"], "reason": result.get("block_reason")},
+    }
 
 
 def _coverage_gap(
@@ -136,6 +218,7 @@ async def refuse_unknown_receiver(
     Task needs a receiver, so only telemetry records it.
     """
     start = time.monotonic()
+    await _check_stops(request_data, sender, workspace, db)
     violations = [
         {
             "layer": "rule",
@@ -150,11 +233,23 @@ async def refuse_unknown_receiver(
     await _emit_telemetry(
         result, request_data, sender, workspace, db, start, [], violations=violations
     )
-    return result
+    return _answer(request_data, result)
 
 
 async def run_inspection(
     request_data: dict[str, Any], sender: Any, workspace: Any, db: AsyncSession
+) -> dict[str, Any]:
+    """Decide about a message. In log-only mode that is recorded, and the message passes."""
+    stops = await _check_stops(request_data, sender, workspace, db)
+    return _answer(request_data, await _inspect(request_data, sender, workspace, db, stops))
+
+
+async def _inspect(
+    request_data: dict[str, Any],
+    sender: Any,
+    workspace: Any,
+    db: AsyncSession,
+    stops: list[dict[str, Any]],
 ) -> dict[str, Any]:
     """Run the full 5-layer detection pipeline plus identity/delegation checks and telemetry emission.
 
@@ -174,7 +269,7 @@ async def run_inspection(
         "name": "firewall.rate_limit",
         "span_id": uuid.uuid4().hex,
         "parent_span_id": cast(str, request_data.get("parent_span_id") or uuid.uuid4().hex),
-        "duration_ms": 0,
+        "duration_ms": None,
         "attributes": {
             "scope": "agent",
             "allowed": agent_allowed,
@@ -205,7 +300,7 @@ async def run_inspection(
         )
         return result
 
-    violations: list[dict[str, Any]] = []
+    violations: list[dict[str, Any]] = [*stops]
     risk_score = 0.0
     matched_rule_id: str | None = None
     groq_result: dict[str, Any] | None = None
@@ -277,7 +372,7 @@ async def run_inspection(
             payload_hash=payload_hash,
             payload_size_bytes=payload_size,
             risk_score=1.0,
-            decision="block",
+            **_outcome(request_data, "block"),
             decision_reason=f"Blocked: {spend_reason}",
             matched_rule_id=None,
             groq_called=False,
@@ -299,6 +394,7 @@ async def run_inspection(
         }
 
     # ---------- Identity & Delegation checks ----------
+    layer_start = time.monotonic()
     signature_valid = True
     delegation_chain: list[str] = []
     delegation_depth = 0
@@ -459,29 +555,19 @@ async def run_inspection(
         request_data["_delegation_depth"] = delegation_depth
         request_data["_delegation_signature_valid"] = signature_valid
 
-    # ---------- Quarantined workflow ----------
-    quarantined = await find_quarantine(
-        db,
-        workspace.id,
-        root_task_id=as_uuid(request_data.get("root_task_id") or request_data.get("task_id")),
-        task_ids=(
-            as_uuid(request_data.get("task_id")),
-            as_uuid(request_data.get("parent_task_id")),
-        ),
+    trace_events.append(
+        {
+            "name": "firewall.identity",
+            "span_id": uuid.uuid4().hex,
+            "parent_span_id": parent_span_id,
+            "duration_ms": int((time.monotonic() - layer_start) * 1000),
+            "attributes": {
+                "signed": bool(sender_signature),
+                "delegated": bool(delegation_token_compact),
+                "violations_count": len(violations),
+            },
+        }
     )
-    if quarantined:
-        violations.append(
-            {
-                "layer": "policy",
-                "violation_type": WORKFLOW_QUARANTINED,
-                "severity": "high",
-                "details": {
-                    "root_task_id": str(quarantined),
-                    "hint": "This workflow is quarantined. Its messages are refused until "
-                    "someone releases it on the Workflows page.",
-                },
-            }
-        )
 
     hard_block_reason = next(
         (v["violation_type"] for v in violations if v["violation_type"] in _HARD_BLOCK_VIOLATIONS),
@@ -781,7 +867,7 @@ async def run_inspection(
                 "name": "firewall.ips_signatures",
                 "span_id": uuid.uuid4().hex,
                 "parent_span_id": parent_span_id,
-                "duration_ms": 0,
+                "duration_ms": None,
                 "attributes": {
                     "matches_count": len(ips_matches),
                     "ips_mode": ips_mode,
@@ -806,7 +892,7 @@ async def run_inspection(
                     "name": "firewall.pii_scan",
                     "span_id": uuid.uuid4().hex,
                     "parent_span_id": parent_span_id,
-                    "duration_ms": 0,
+                    "duration_ms": None,
                     "attributes": {
                         "pii_matches_count": len(pii_matches),
                         "pattern_types": list({m.pattern_type for m in pii_matches}),
@@ -1042,7 +1128,7 @@ async def run_inspection(
             pass  # SOC alert creation failure must not affect the decision
 
     # ---------- Post-decision: IPS Auto-containment (new) ----------
-    if violations and ips_mode == "block_and_suspend":
+    if violations and ips_mode == "block_and_suspend" and not request_data["_log_only"]:
         try:
             from a2a_firewall.detection.ips_signatures import get_violation_counter
 
@@ -1175,16 +1261,19 @@ async def _emit_telemetry(
         sender_agent_id=sender.id,
         receiver_agent_id=as_uuid(request_data.get("receiver_agent_id")),
         task_type=request_data.get("task_type"),
-        decision=result.get("decision"),
+        decision=_outcome(request_data, result["decision"])["decision"],
         risk_score=result.get("risk_score", 0.0),
         violations=violations,
         delegation_chain=delegation_chain or [],
         delegation_depth=delegation_depth,
         message_hash=result.get("trace_id"),
         chain_hash=None,
-        signature_valid=signature_valid,
+        # None: the message was not signed
+        signature_valid=signature_valid
+        if request_data.get("sender_signature") or not signature_valid
+        else None,
         latency_ms=total_ms,
-        groq_called=groq_result is not None,
+        groq_called=bool(groq_result and groq_result.get("called")),
         groq_rationale=groq_result.get("rationale") if groq_result else None,
         otel_trace_id=request_data.get("trace_id"),
         otel_span_id=request_data.get("parent_span_id"),
@@ -1233,9 +1322,21 @@ async def _save_and_return(
 ) -> dict[str, Any]:
     task_id = uuid.UUID(req["task_id"])
     total_ms = int((time.monotonic() - start) * 1000)
+    log_only = req.get("_log_only", False)
+    outcome = _outcome(req, decision)
     review_token: str | None = None
-    if decision == "review":
+    if decision == "review" and not log_only:  # nobody is waiting for an answer in log-only mode
         review_token = secrets.token_urlsafe(32)
+    if log_only and decision != "allow":
+        trace_events.append(
+            {
+                "name": "firewall.log_only",
+                "span_id": uuid.uuid4().hex,
+                "parent_span_id": parent_span_id,
+                "duration_ms": 0,
+                "attributes": {"decision": decision, "allowed": True},
+            }
+        )
 
     # Resolve declared_intent and intent_drift_score from request_data extras
     # (set by run_inspection before calling _save_and_return)
@@ -1259,7 +1360,7 @@ async def _save_and_return(
         payload_hash=payload_hash,
         payload_size_bytes=payload_size,
         risk_score=risk_score,
-        decision=decision,
+        **outcome,
         decision_reason=reason,
         matched_rule_id=uuid.UUID(matched_rule_id) if matched_rule_id else None,
         groq_called=groq_called,
@@ -1367,8 +1468,10 @@ async def _save_and_return(
         envelope = build_decision_envelope(
             workspace_id=str(workspace.id),
             task_id=str(task_id),
-            decision=decision,
-            reason=reason,
+            decision=outcome["decision"],
+            reason=f"Passed in log-only mode. Would be: {decision} ({reason or 'see the violations'})"
+            if log_only and decision != "allow"
+            else reason,
             risk_score=risk_score,
             violations=violations,
             input_hashes={"payload": payload_hash, "task_id": str(task_id)},
@@ -1404,7 +1507,7 @@ async def _save_and_return(
             bundle = violations_to_stix_bundle(
                 threats,
                 req,
-                decision,
+                outcome["decision"],
                 risk_score,
                 str(workspace.id),
                 getattr(workspace, "name", ""),
@@ -1480,7 +1583,7 @@ async def _update_workflow_state(
             row.cumulative_exposure = state.cumulative_exposure
             row.distinct_agents = state.distinct_agents
             row.anomalies = anomalies
-            if critical and not row.quarantined:
+            if critical and not row.quarantined and not request_data.get("_log_only"):
                 row.quarantined = True
                 found = ", ".join(sorted({a["anomaly_type"].replace("_", " ") for a in critical}))
                 add_audit_entry(
@@ -1561,7 +1664,7 @@ async def _rate_limit_response(
         payload_hash=payload_hash,
         payload_size_bytes=payload_size,
         risk_score=1.0,
-        decision="block",
+        **_outcome(req, "block"),
         decision_reason=f"{scope}_rate_limit_exceeded",
         groq_called=False,
         total_latency_ms=total_ms,
@@ -1620,15 +1723,16 @@ async def _replay_response(
 ) -> dict[str, Any]:
     """Return the original decision for a replayed task_id, with the same review_token if pending."""
     review_token: str | None = None
-    decision = cached.decision
-    if cached.decision == "review":
+    # What passed in log-only mode does not pass again once the firewall enforces
+    decision = cached.would_decide or cached.decision
+    if decision == "review":
         result = await db.execute(select(ReviewItem).where(ReviewItem.task_id == cached.id))
         ri = result.scalar_one_or_none()
         review_token = ri.review_token if ri and ri.status == "pending" else None
         # Once a human has decided, a retry of the same request gets that decision.
         if ri and ri.status == "approved":
             decision = "allow"
-        elif ri and ri.status == "rejected":
+        elif ri is None or ri.status == "rejected":
             decision = "block"
 
     return {

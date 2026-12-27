@@ -6,7 +6,7 @@ import contextlib
 import csv
 import io
 import uuid
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
@@ -131,7 +131,7 @@ async def update_workspace_spend(
     if body.reset_day_of_month is not None:
         limit.reset_day_of_month = body.reset_day_of_month
 
-    limit.updated_at = datetime.utcnow()
+    limit.updated_at = datetime.now(UTC)
     add_audit_entry(
         db,
         ws,
@@ -232,7 +232,7 @@ async def set_agent_spend_limit(
         lim.monthly_budget_usd = body.monthly_budget_usd
         lim.token_budget = body.token_budget
         lim.is_active = body.is_active
-        lim.updated_at = datetime.utcnow()
+        lim.updated_at = datetime.now(UTC)
 
     await db.flush()
     add_audit_entry(
