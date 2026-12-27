@@ -34,7 +34,10 @@ import {
   CreditCard,
   Radio,
 } from "lucide-react";
+import { useAccess } from "@/components/access";
 import { useApiKey } from "@/hooks/use-api-key";
+import { setActiveWorkspace } from "@/lib/api";
+import { roleName } from "@/lib/roles";
 
 interface NavSection {
   title: string;
@@ -43,6 +46,9 @@ interface NavSection {
     label: string;
     icon: any;
     badge?: string;
+    /** Hidden from people without this permission. */
+    permission?: string;
+    ownerOnly?: boolean;
   }>;
 }
 
@@ -50,60 +56,78 @@ const SECTIONS: NavSection[] = [
   {
     title: "Operations",
     items: [
-      { href: "/dashboard", label: "SOC Dashboard", icon: Siren },
-      { href: "/dashboard/telemetry", label: "Live Inspector", icon: Activity },
-      { href: "/dashboard/review", label: "Review Queue", icon: MessageSquare },
-      { href: "/dashboard/violations", label: "Violations", icon: ShieldAlert },
+      { href: "/dashboard", label: "SOC Dashboard", icon: Siren, permission: "soc:read" },
+      { href: "/dashboard/telemetry", label: "Live Inspector", icon: Activity, permission: "telemetry:read" },
+      { href: "/dashboard/review", label: "Review Queue", icon: MessageSquare, permission: "review:read" },
+      { href: "/dashboard/violations", label: "Violations", icon: ShieldAlert, permission: "soc:read" },
     ],
   },
   {
     title: "Agent Security Fabric",
     items: [
-      { href: "/dashboard/evidence", label: "Evidence Envelopes", icon: FileCheck, badge: "v1.2" },
-      { href: "/dashboard/memory", label: "Memory / RAG Firewall", icon: Brain, badge: "v1.2" },
-      { href: "/dashboard/workflows", label: "Multi-Agent Workflows", icon: GitMerge, badge: "v1.2" },
-      { href: "/dashboard/dlp", label: "DLP & Tokenization", icon: Lock, badge: "v1.2" },
-      { href: "/dashboard/threat-intel", label: "Threat Intelligence", icon: Radio, badge: "STIX 2.1" },
+      { href: "/dashboard/evidence", label: "Evidence Envelopes", icon: FileCheck, badge: "v1.2", permission: "audit:read" },
+      { href: "/dashboard/memory", label: "Memory / RAG Firewall", icon: Brain, badge: "v1.2", permission: "agents:read" },
+      { href: "/dashboard/workflows", label: "Multi-Agent Workflows", icon: GitMerge, badge: "v1.2", permission: "soc:read" },
+      { href: "/dashboard/dlp", label: "DLP & Tokenization", icon: Lock, badge: "v1.2", permission: "policies:read" },
+      { href: "/dashboard/threat-intel", label: "Threat Intelligence", icon: Radio, badge: "STIX 2.1", permission: "soc:read" },
       { href: "/dashboard/integrations/n8n", label: "n8n Cloud & Nodes", icon: Workflow, badge: "VERIFIED" },
     ],
   },
   {
     title: "Governance & Control",
     items: [
-      { href: "/dashboard/billing", label: "Billing & Plans", icon: CreditCard, badge: "Razorpay" },
-      { href: "/dashboard/spend", label: "Spend & Budgets", icon: DollarSign },
-      { href: "/dashboard/rbac", label: "Access & RBAC", icon: Users },
-      { href: "/dashboard/network", label: "Network & IP Filter", icon: Network },
-      { href: "/dashboard/compliance", label: "Compliance & Posture", icon: ScrollText },
-      { href: "/dashboard/audit", label: "Enterprise Audit Logs", icon: GitFork },
-      { href: "/dashboard/retention", label: "Data Retention", icon: Database },
-      { href: "/dashboard/scim", label: "SCIM Provisioning", icon: UserCheck },
-      { href: "/dashboard/ips", label: "IPS Signatures", icon: Shield },
-      { href: "/dashboard/identity", label: "Identity & Keys", icon: KeyRound },
-      { href: "/dashboard/agents", label: "Agent Registry", icon: Bot },
-      { href: "/dashboard/policies", label: "Firewall Policies", icon: FileText },
+      { href: "/dashboard/billing", label: "Billing & Plans", icon: CreditCard, badge: "Razorpay", ownerOnly: true },
+      { href: "/dashboard/spend", label: "Spend & Budgets", icon: DollarSign, permission: "spend:read" },
+      { href: "/dashboard/rbac", label: "Access & RBAC", icon: Users, permission: "members:read" },
+      { href: "/dashboard/network", label: "Network & IP Filter", icon: Network, permission: "network:read" },
+      { href: "/dashboard/compliance", label: "Compliance & Posture", icon: ScrollText, permission: "compliance:read" },
+      { href: "/dashboard/audit", label: "Enterprise Audit Logs", icon: GitFork, permission: "audit:read" },
+      { href: "/dashboard/retention", label: "Data Retention", icon: Database, permission: "retention:read" },
+      { href: "/dashboard/scim", label: "SCIM Provisioning", icon: UserCheck, permission: "scim:manage" },
+      { href: "/dashboard/ips", label: "IPS Signatures", icon: Shield, permission: "policies:read" },
+      { href: "/dashboard/identity", label: "Identity & Keys", icon: KeyRound, permission: "agents:read" },
+      { href: "/dashboard/agents", label: "Agent Registry", icon: Bot, permission: "agents:read" },
+      { href: "/dashboard/policies", label: "Firewall Policies", icon: FileText, permission: "policies:read" },
     ],
   },
   {
     title: "Labs & Demos",
     items: [
-      { href: "/dashboard/demo", label: "Live Attack Demo", icon: Flame },
-      { href: "/dashboard/delegation-demo", label: "Delegation Demo", icon: Link2 },
-      { href: "/dashboard/simulation", label: "Simulation", icon: FlaskConical },
+      { href: "/dashboard/demo", label: "Live Attack Demo", icon: Flame, permission: "agents:write" },
+      { href: "/dashboard/delegation-demo", label: "Delegation Demo", icon: Link2, permission: "agents:write" },
+      { href: "/dashboard/simulation", label: "Simulation", icon: FlaskConical, permission: "agents:write" },
       { href: "/dashboard/workspace", label: "Workspace", icon: Settings2 },
     ],
   },
 ];
 
+/** The permission a page needs, if any. */
+export function pagePermission(pathname: string): string | undefined {
+  return SECTIONS.flatMap((s) => s.items).find((i) => i.href === pathname)?.permission;
+}
+
 export function Sidebar() {
   const pathname = usePathname();
-  const { clear } = useApiKey();
+  const { clear, sessionToken } = useApiKey();
+  const { me, workspace, can } = useAccess();
   const router = useRouter();
 
   function handleLogout() {
     clear();
     router.push("/login");
   }
+
+  function switchWorkspace(id: string) {
+    setActiveWorkspace(id);
+    // eslint-disable-next-line @next/next/no-location-assign-relative-destination -- a full load, so nothing of the old workspace stays
+    window.location.assign("/dashboard");
+  }
+
+  const isOwner = !workspace || workspace.access.role === "owner";
+  const sections = SECTIONS.map((section) => ({
+    ...section,
+    items: section.items.filter((i) => can(i.permission) && (isOwner || !i.ownerOnly)),
+  })).filter((section) => section.items.length > 0);
 
   return (
     <aside className="fixed inset-y-0 left-0 z-30 flex w-[240px] flex-col material-soft border-r border-hairline bg-surface/80">
@@ -133,7 +157,7 @@ export function Sidebar() {
 
       {/* Nav List */}
       <nav className="flex-1 overflow-y-auto px-3 py-4 space-y-4">
-        {SECTIONS.map((section) => (
+        {sections.map((section) => (
           <div key={section.title}>
             <div className="eyebrow px-2 mb-1.5 text-[10px] uppercase font-mono tracking-wider text-ink-muted/80">
               {section.title}
@@ -180,7 +204,32 @@ export function Sidebar() {
       </nav>
 
       {/* Footer */}
-      <div className="border-t border-hairline p-3">
+      <div className="border-t border-hairline p-3 space-y-2">
+        {workspace && (
+          <div className="px-2.5 text-[11.5px] leading-snug">
+            <div className="truncate font-medium text-ink-primary">
+              {sessionToken && me ? me.account.email : "Signed in with a key"}
+            </div>
+            <div className="truncate text-ink-muted">
+              {sessionToken && `${roleName(workspace.access.role)} · `}
+              {workspace.name}
+            </div>
+          </div>
+        )}
+        {workspace && sessionToken && me && me.workspaces.length > 1 && (
+          <select
+            aria-label="Switch workspace"
+            value={workspace.id}
+            onChange={(e) => switchWorkspace(e.target.value)}
+            className="w-full rounded-lg border border-hairline bg-surface-elevated px-2 py-1.5 text-[12px] text-ink-primary"
+          >
+            {me.workspaces.map((w) => (
+              <option key={w.id} value={w.id}>
+                {w.name}
+              </option>
+            ))}
+          </select>
+        )}
         <button
           onClick={handleLogout}
           className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-[13px] text-ink-muted transition-colors hover:bg-surface-elevated hover:text-ink-primary border border-transparent hover:border-hairline"

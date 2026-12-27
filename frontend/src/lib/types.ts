@@ -17,6 +17,33 @@ export interface Workspace {
   compliance_frameworks?: string[];
   ips_mode?: string;
   created_at: string;
+  access: {
+    name: string;
+    kind: "user" | "workspace_key" | "api_key";
+    role: string;
+    permissions: string[];
+  };
+}
+
+/** The signed-in account and every workspace it can open. */
+export interface Me {
+  account: {
+    id: string;
+    email: string;
+    full_name: string | null;
+    tier: string;
+    provider: string;
+    has_password: boolean;
+  };
+  workspaces: Array<{ id: string; name: string; admin_email: string; role: string }>;
+}
+
+export interface Invite {
+  workspace_name: string;
+  email: string;
+  name: string;
+  role: string;
+  has_account: boolean;
 }
 
 export interface Agent {
@@ -56,8 +83,20 @@ export interface ReviewItem {
   task_id: string;
   review_token: string;
   expires_at: string;
-  status?: string;
-  reviewer_notes?: string;
+  status: "pending" | "approved" | "rejected";
+  trace_id: string | null;
+  sender: string | null;
+  receiver: string | null;
+  task_type: string;
+  risk_score: number;
+  payload: unknown;
+  decision_reason: string | null;
+  /** The policy that asked for a review, if one did. */
+  policy: string | null;
+  violations: Array<{ type: string; severity: Severity }>;
+  reviewer_notes: string | null;
+  decided_by: string | null;
+  decided_at: string | null;
 }
 
 export interface FirewallResponse {
@@ -130,7 +169,8 @@ export interface StatsOverview {
 export interface LoginResponse {
   workspace_id: string;
   admin_email: string;
-  api_key: string;
+  /** Null for invited members: the workspace key has full access. */
+  api_key: string | null;
   session_token?: string;
   account?: {
     id: string;
@@ -451,6 +491,8 @@ export interface WorkspaceMemberItem {
   permissions: string[];
   effective_permissions: string[];
   is_active: boolean;
+  is_owner: boolean;
+  status: "joined" | "invited" | "not_joined";
   scim_external_id: string | null;
   created_at: string | null;
 }

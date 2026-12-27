@@ -4,6 +4,8 @@ import { useState, useCallback } from "react";
 import { usePolling } from "@/hooks/use-polling";
 import { LoadError } from "@/components/ui/load-error";
 import { rbac } from "@/lib/api";
+import { ASSIGNABLE_ROLES, roleName } from "@/lib/roles";
+import { useAccess } from "@/components/access";
 import type { WorkspaceMemberItem, CustomRoleItem } from "@/lib/types";
 import { Header } from "@/components/layout/header";
 import { Card, CardHeader, CardTitle, CardContent } from "@/components/ui/card";
@@ -16,6 +18,8 @@ import {
   UserPlus,
   KeyRound,
   Check,
+  Copy,
+  Link2,
   X,
   Lock,
   Edit2,
@@ -32,11 +36,29 @@ export default function RbacPage() {
   // Form inputs
   const [inviteEmail, setInviteEmail] = useState("");
   const [inviteName, setInviteName] = useState("");
-  const [inviteRole, setInviteRole] = useState("developer");
+  const [inviteRole, setInviteRole] = useState("viewer");
   const [selectedPermissions, setSelectedPermissions] = useState<string[]>([]);
   const [newRoleName, setNewRoleName] = useState("");
   const [newRoleDesc, setNewRoleDesc] = useState("");
   const [saving, setSaving] = useState(false);
+  const [inviteLink, setInviteLink] = useState<{ email: string; url: string } | null>(null);
+  const [copied, setCopied] = useState(false);
+  const { can } = useAccess();
+  const canManage = can("members:manage");
+
+  function showInvite(email: string, token: string) {
+    setCopied(false);
+    setInviteLink({ email, url: `${window.location.origin}/invite#${token}` });
+  }
+
+  async function handleNewLink(member: WorkspaceMemberItem) {
+    try {
+      showInvite(member.email, (await rbac.renewInvite(member.id)).invite_token);
+      refreshMembers();
+    } catch (err: any) {
+      alert(err.message || "Failed to create an invite link");
+    }
+  }
 
   const {
     data: members,
@@ -73,13 +95,14 @@ export default function RbacPage() {
     if (!inviteEmail || !inviteName) return;
     setSaving(true);
     try {
-      await rbac.inviteMember({
+      const invited = await rbac.inviteMember({
         email: inviteEmail,
         name: inviteName,
         role: inviteRole,
         permissions: selectedPermissions,
       });
       setIsInviting(false);
+      showInvite(invited.email, invited.invite_token);
       setInviteEmail("");
       setInviteName("");
       setSelectedPermissions([]);
@@ -147,13 +170,21 @@ export default function RbacPage() {
   }
 
   const allPermKeys = Object.keys(permData?.permissions || {});
+  const roleOptions = [
+    ...ASSIGNABLE_ROLES,
+    ...(rolesData?.custom_roles.map((r) => r.name) ?? []),
+  ].map((role) => (
+    <option key={role} value={role}>
+      {roleName(role)}
+    </option>
+  ));
 
   return (
     <div className="space-y-6">
       <Header
         title="Access & Role-Based Access Control (RBAC)"
         description="Manage workspace team members, role assignments, and fine-grained capability security boundaries."
-        action={
+        action={canManage && (
           <div className="flex items-center gap-3">
             <Button
               variant="outline"
@@ -178,7 +209,7 @@ export default function RbacPage() {
               <UserPlus size={14} /> Invite Member
             </Button>
           </div>
-        }
+        )}
       />
 
       <LoadError error={membersError ?? rolesError ?? permError} />
@@ -239,7 +270,7 @@ export default function RbacPage() {
                           }
                           className="capitalize font-mono text-[10px]"
                         >
-                          {m.role.replace("_", " ")}
+                          {m.is_owner ? "Owner" : roleName(m.role)}
                         </Badge>
                       </td>
                       <td className="py-3 px-4">
@@ -253,29 +284,60 @@ export default function RbacPage() {
                         )}
                       </td>
                       <td className="py-3 px-4">
-                        <Badge variant={m.is_active ? "success" : "destructive"} className="text-[10px]">
-                          {m.is_active ? "Active" : "Disabled"}
+                        <Badge
+                          variant={
+                            !m.is_active
+                              ? "destructive"
+                              : m.status === "joined"
+                                ? "success"
+                                : "outline"
+                          }
+                          className="text-[10px]"
+                        >
+                          {!m.is_active
+                            ? "Disabled"
+                            : m.status === "joined"
+                              ? "Active"
+                              : m.status === "invited"
+                                ? "Invited"
+                                : "Not joined"}
                         </Badge>
                       </td>
                       <td className="py-3 px-4 text-right">
-                        <div className="flex items-center justify-end gap-1.5">
-                          <Button
-                            variant="ghost"
-                            size="xs"
-                            onClick={() => setEditingMember(m)}
-                            className="text-ink-muted hover:text-ink-primary"
-                          >
-                            <Edit2 size={13} />
-                          </Button>
-                          <Button
-                            variant="ghost"
-                            size="xs"
-                            onClick={() => handleRemoveMember(m.id)}
-                            className="text-ink-muted hover:text-rose-400"
-                          >
-                            <Trash2 size={13} />
-                          </Button>
-                        </div>
+                        {canManage && !m.is_owner && (
+                          <div className="flex items-center justify-end gap-1.5">
+                            {m.is_active && m.status !== "joined" && (
+                              <Button
+                                variant="ghost"
+                                size="xs"
+                                aria-label={`New invite link for ${m.name}`}
+                                title="New invite link"
+                                onClick={() => handleNewLink(m)}
+                                className="text-ink-muted hover:text-ink-primary"
+                              >
+                                <Link2 size={13} />
+                              </Button>
+                            )}
+                            <Button
+                              variant="ghost"
+                              size="xs"
+                              aria-label={`Edit ${m.name}`}
+                              onClick={() => setEditingMember(m)}
+                              className="text-ink-muted hover:text-ink-primary"
+                            >
+                              <Edit2 size={13} />
+                            </Button>
+                            <Button
+                              variant="ghost"
+                              size="xs"
+                              aria-label={`Remove ${m.name}`}
+                              onClick={() => handleRemoveMember(m.id)}
+                              className="text-ink-muted hover:text-rose-400"
+                            >
+                              <Trash2 size={13} />
+                            </Button>
+                          </div>
+                        )}
                       </td>
                     </tr>
                   ))
@@ -302,10 +364,13 @@ export default function RbacPage() {
         </CardHeader>
         <CardContent className="p-4">
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-            {rolesData?.standard_roles &&
-              Object.entries(rolesData.standard_roles).map(([key, r]) => (
+            {rolesData &&
+              [
+                ...Object.entries(rolesData.standard_roles),
+                ...rolesData.custom_roles.map((r) => ["custom", r] as const),
+              ].map(([key, r]) => (
                 <div
-                  key={key}
+                  key={`${key}-${r.name}`}
                   className="material-elevated border border-hairline rounded-xl p-4 space-y-3"
                 >
                   <div className="flex items-center justify-between">
@@ -367,12 +432,7 @@ export default function RbacPage() {
                   onChange={(e) => setInviteRole(e.target.value)}
                   className="w-full bg-surface-elevated border border-hairline rounded-lg px-3 py-2 text-ink-primary font-sans"
                 >
-                  <option value="developer">Developer</option>
-                  <option value="security_admin">Security Administrator</option>
-                  <option value="soc_analyst">SOC Analyst</option>
-                  <option value="auditor">Auditor (Read-Only)</option>
-                  <option value="viewer">Viewer</option>
-                  <option value="admin">Full Administrator</option>
+                  {roleOptions}
                 </select>
               </div>
 
@@ -407,7 +467,41 @@ export default function RbacPage() {
                 Cancel
               </Button>
               <Button variant="default" size="sm" disabled={saving} onClick={handleInviteMember}>
-                {saving ? "Inviting..." : "Send Invitation"}
+                {saving ? "Creating..." : "Create Invite Link"}
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Invite Link Modal */}
+      {inviteLink && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4">
+          <div className="material-elevated border border-hairline-strong rounded-2xl w-full max-w-lg p-6 shadow-2xl space-y-4">
+            <h3 className="text-lg font-bold text-ink-primary">Send this link to {inviteLink.email}</h3>
+            <p className="text-xs text-ink-muted leading-relaxed">
+              No email is sent for you, so share it yourself. It works once and expires in 7 days.
+              Anyone with the link can join as this person.
+            </p>
+            <div className="flex gap-2">
+              <input
+                readOnly
+                aria-label="Invite link"
+                value={inviteLink.url}
+                onFocus={(e) => e.target.select()}
+                className="w-full bg-surface-elevated border border-hairline rounded-lg px-3 py-2 text-xs text-ink-primary font-mono"
+              />
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => navigator.clipboard.writeText(inviteLink.url).then(() => setCopied(true))}
+              >
+                {copied ? <Check size={14} /> : <Copy size={14} />} {copied ? "Copied" : "Copy"}
+              </Button>
+            </div>
+            <div className="flex justify-end">
+              <Button variant="default" size="sm" onClick={() => setInviteLink(null)}>
+                Done
               </Button>
             </div>
           </div>
@@ -429,12 +523,7 @@ export default function RbacPage() {
                   onChange={(e) => setEditingMember({ ...editingMember, role: e.target.value })}
                   className="w-full bg-surface-elevated border border-hairline rounded-lg px-3 py-2 text-ink-primary font-sans"
                 >
-                  <option value="developer">Developer</option>
-                  <option value="security_admin">Security Administrator</option>
-                  <option value="soc_analyst">SOC Analyst</option>
-                  <option value="auditor">Auditor (Read-Only)</option>
-                  <option value="viewer">Viewer</option>
-                  <option value="admin">Full Administrator</option>
+                  {roleOptions}
                 </select>
               </div>
               <div className="flex items-center justify-between p-2 rounded-lg bg-surface border border-hairline">

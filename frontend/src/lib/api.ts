@@ -2,8 +2,10 @@ import type {
   Agent,
   AgentWithKey,
   FirewallResponse,
+  Invite,
   LineageNode,
   LoginResponse,
+  Me,
   Policy,
   ReviewItem,
   StatsOverview,
@@ -42,6 +44,7 @@ const API_BASE = process.env.NEXT_PUBLIC_API_URL ?? "";
 const KEY_STORAGE = "a2a_workspace_key";
 const SESSION_STORAGE = "a2a_session_token";
 const ACCOUNT_STORAGE = "a2a_account_info";
+const ACTIVE_WORKSPACE_STORAGE = "a2a_active_workspace";
 
 export function getApiKey(): string | null {
   if (typeof window === "undefined") return null;
@@ -73,6 +76,16 @@ export function clearSessionToken(): void {
   window.dispatchEvent(new Event("session-change"));
 }
 
+/** The workspace someone switched to, or null for the one they signed in to. */
+export function getActiveWorkspace(): string | null {
+  if (typeof window === "undefined") return null;
+  return localStorage.getItem(ACTIVE_WORKSPACE_STORAGE);
+}
+
+export function setActiveWorkspace(id: string): void {
+  localStorage.setItem(ACTIVE_WORKSPACE_STORAGE, id);
+}
+
 export function getAccountInfo(): { id?: string; email?: string; tier?: string; full_name?: string } | null {
   if (typeof window === "undefined") return null;
   const raw = localStorage.getItem(ACCOUNT_STORAGE);
@@ -98,9 +111,56 @@ export function clearAuth(): void {
   clearApiKey();
   clearSessionToken();
   if (typeof window !== "undefined") {
+    localStorage.removeItem(ACTIVE_WORKSPACE_STORAGE);
     localStorage.removeItem(ACCOUNT_STORAGE);
     window.dispatchEvent(new Event("account-change"));
   }
+}
+
+function authHeaders(): Record<string, string> {
+  const apiKey = getApiKey();
+  const sessionToken = getSessionToken();
+  const workspaceId = getActiveWorkspace();
+
+  // A workspace key only opens its own workspace, so after switching the
+  // session is sent with the chosen workspace instead.
+  if (sessionToken && workspaceId) {
+    return {
+      Authorization: `Bearer ${sessionToken}`,
+      "X-Session-Token": sessionToken,
+      "X-Workspace-Id": workspaceId,
+    };
+  }
+
+  // Otherwise send both, so workspace endpoints and account endpoints each
+  // find the credential they need.
+  const headers: Record<string, string> = {};
+  const bearer = apiKey ?? sessionToken;
+  if (bearer) headers.Authorization = `Bearer ${bearer}`;
+  if (apiKey) headers["X-Workspace-Key"] = apiKey;
+  if (sessionToken) headers["X-Session-Token"] = sessionToken;
+  return headers;
+}
+
+async function toApiError(res: Response): Promise<ApiError> {
+  const errBody = await res.text();
+  const isHtml = res.headers.get("Content-Type")?.includes("text/html");
+  let message = (!isHtml && errBody) || res.statusText || `Request failed (${res.status})`;
+  try {
+    const parsed = JSON.parse(errBody);
+    if (parsed.detail) {
+      message = typeof parsed.detail === "string"
+        ? parsed.detail
+        : Array.isArray(parsed.detail)
+          ? parsed.detail.map((d: { msg?: string; loc?: string[] }) => d.msg ?? JSON.stringify(d)).join("; ")
+          : JSON.stringify(parsed.detail);
+    } else if (typeof parsed.error?.message === "string") {
+      message = parsed.error.message;
+    }
+  } catch {
+    // not JSON, use raw text
+  }
+  return new ApiError(res.status, message);
 }
 
 async function request<T>(
@@ -108,27 +168,8 @@ async function request<T>(
   init: RequestInit = {},
   signal?: AbortSignal
 ): Promise<T> {
-  const apiKey = getApiKey();
-  const sessionToken = getSessionToken();
-  const headers = new Headers(init.headers);
-
-  // Send both Workspace API Key and JWT Session Token so all endpoints
-  // (both legacy Workspace-scoped endpoints and new SaaS Account-scoped endpoints)
-  // authenticate seamlessly with zero friction.
-  if (!headers.has("Authorization")) {
-    if (apiKey) {
-      headers.set("Authorization", `Bearer ${apiKey}`);
-    } else if (sessionToken) {
-      headers.set("Authorization", `Bearer ${sessionToken}`);
-    }
-  }
-  if (apiKey && !headers.has("X-Workspace-Key")) {
-    headers.set("X-Workspace-Key", apiKey);
-  }
-  if (sessionToken && !headers.has("X-Session-Token")) {
-    headers.set("X-Session-Token", sessionToken);
-  }
-
+  const headers = new Headers({ ...authHeaders() });
+  new Headers(init.headers).forEach((value, name) => headers.set(name, value));
   if (!headers.has("Content-Type") && init.body) {
     headers.set("Content-Type", "application/json");
   }
@@ -137,28 +178,21 @@ async function request<T>(
     headers,
     signal,
   });
-  if (!res.ok) {
-    const errBody = await res.text();
-    const isHtml = res.headers.get("Content-Type")?.includes("text/html");
-    let message = (!isHtml && errBody) || res.statusText || `Request failed (${res.status})`;
-    try {
-      const parsed = JSON.parse(errBody);
-      if (parsed.detail) {
-        message = typeof parsed.detail === "string"
-          ? parsed.detail
-          : Array.isArray(parsed.detail)
-            ? parsed.detail.map((d: { msg?: string; loc?: string[] }) => d.msg ?? JSON.stringify(d)).join("; ")
-            : JSON.stringify(parsed.detail);
-      } else if (typeof parsed.error?.message === "string") {
-        message = parsed.error.message;
-      }
-    } catch {
-      // not JSON, use raw text
-    }
-    throw new ApiError(res.status, message);
-  }
+  if (!res.ok) throw await toApiError(res);
   if (res.status === 204) return undefined as T;
   return (await res.json()) as T;
+}
+
+/** Save a protected file. A plain link would not carry the sign-in, so it would be refused. */
+async function download(path: string, filename: string): Promise<void> {
+  const res = await fetch(`${API_BASE}${path}`, { headers: authHeaders() });
+  if (!res.ok) throw await toApiError(res);
+  const url = URL.createObjectURL(await res.blob());
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  link.click();
+  URL.revokeObjectURL(url);
 }
 
 export class ApiError extends Error {
@@ -170,6 +204,7 @@ export class ApiError extends Error {
 }
 
 function storeLogin(res: LoginResponse): LoginResponse {
+  clearAuth(); // never mix this sign-in with the previous person's key or workspace
   if (res.api_key) setApiKey(res.api_key);
   if (res.session_token) setSessionToken(res.session_token);
   if (res.account) setAccountInfo(res.account);
@@ -199,7 +234,16 @@ export const auth = {
     });
     setApiKey(res.api_key);
   },
-  me: () => request<{ account: any; workspaces: any[] }>("/v1/auth/me"),
+  me: () => request<Me>("/v1/auth/me"),
+  viewInvite: (token: string) =>
+    request<Invite>("/v1/auth/invite", { method: "POST", body: JSON.stringify({ token }) }),
+  acceptInvite: async (body: { token: string; password: string; full_name?: string }) =>
+    storeLogin(
+      await request<LoginResponse>("/v1/auth/invite/accept", {
+        method: "POST",
+        body: JSON.stringify(body),
+      })
+    ),
 };
 
 export const workspaces = {
@@ -305,9 +349,10 @@ export const violations = {
 };
 
 export const review = {
-  list: () => request<ReviewItem[]>("/v1/review"),
+  list: (status: "pending" | "decided" = "pending") =>
+    request<ReviewItem[]>(`/v1/review?status=${status}&limit=20`),
   decide: (token: string, action: "approve" | "reject", notes?: string) =>
-    request<{ status: string }>(`/v1/review/${token}/decide`, {
+    request<{ status: string; decided_by: string }>(`/v1/review/${token}/decide`, {
       method: "POST",
       body: JSON.stringify({ action, notes }),
     }),
@@ -612,14 +657,8 @@ export const audit = {
     if (since) q.set("since", since);
     return request<AuditChainExport>(`/v1/audit/delegation-chains?${q.toString()}`);
   },
-  exportCsvUrl: (limit = 100, since?: string) => {
-    const apiKey = getApiKey();
-    const q = new URLSearchParams();
-    q.set("limit", String(limit));
-    q.set("format", "csv");
-    if (since) q.set("since", since);
-    return `${API_BASE}/v1/audit/delegation-chains?${q.toString()}`;
-  },
+  exportCsv: (limit = 1000) =>
+    download(`/v1/audit/delegation-chains?format=csv&limit=${limit}`, "delegation-chains.csv"),
 };
 
 // ---------------------------------------------------------------------------
@@ -822,10 +861,13 @@ export const spend = {
 export const rbac = {
   members: () => request<WorkspaceMemberItem[]>("/v1/rbac/members"),
   inviteMember: (body: { email: string; name: string; role: string; permissions?: string[] }) =>
-    request<WorkspaceMemberItem>("/v1/rbac/members", {
+    request<{ id: string; email: string; invite_token: string }>("/v1/rbac/members", {
       method: "POST",
       body: JSON.stringify(body),
     }),
+  /** A new invite link for someone who has not joined yet. The old one stops working. */
+  renewInvite: (memberId: string) =>
+    request<{ invite_token: string }>(`/v1/rbac/members/${memberId}/invite`, { method: "POST" }),
   updateMember: (
     memberId: string,
     body: { name?: string; role?: string; permissions?: string[]; is_active?: boolean }
@@ -933,6 +975,9 @@ export const network = {
     request<{ status: string; deleted_id: string }>(`/v1/network/ip-allowlist/${id}`, {
       method: "DELETE",
     }),
+  /** Stops limiting who can open the dashboard. Limits on agents stay. */
+  openDashboard: () =>
+    request<{ status: string }>("/v1/network/open-dashboard", { method: "POST" }),
   rules: () => request<NetworkAccessRuleItem[]>("/v1/network/rules"),
   createRule: (body: {
     priority: number;
@@ -998,7 +1043,8 @@ export const enterpriseAudit = {
       `/v1/audit/logs${qs ? `?${qs}` : ""}`
     );
   },
-  exportCsvUrl: (limit = 500) => `${API_BASE}/v1/audit/logs/export?format=csv&limit=${limit}`,
+  exportCsv: (limit = 1000) =>
+    download(`/v1/audit/logs/export?format=csv&limit=${limit}`, "audit-log.csv"),
 };
 
 // ---------------------------------------------------------------------------

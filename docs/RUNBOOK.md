@@ -275,7 +275,10 @@ Lower `WORKSPACE_RATE_LIMIT_PER_MIN` for production; raise for testing. The limi
 
 ### "Access denied: client IP ... is not in the workspace allowlist"
 
-The dashboard refuses changes that would lock you out, but your IP can still change later. Connect from an allowed IP, or turn off the dashboard entries in the database:
+By default, allowlist entries only limit agents and API keys, so the dashboard opens from any network.
+
+- **An agent is refused:** on **Network & IP Filter**, click **Allow this network** while you are on the same network as the agent.
+- **You cannot open the dashboard:** someone limited the dashboard too. From an allowed network, click **Open to any network** on the same page. If you can't reach one, turn off those entries in the database:
 
 ```sql
 UPDATE ip_allowlist_entries SET is_enabled = false

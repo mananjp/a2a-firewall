@@ -275,8 +275,10 @@ console.log(`Decision: ${response.decision} (Risk: ${response.riskScore})`);
 - **Inference Cost Ledger**: Real-time token consumption tracking across models with CSV export.
 
 ### 2. 👥 Role-Based Access Control (RBAC) (`/dashboard/rbac`)
-- **6 Standard Roles**: `admin`, `security_admin`, `soc_analyst`, `auditor`, `developer`, `viewer`.
-- **Granular Capabilities**: `spend:manage`, `policies:write`, `audit:export`, `network:manage`, `scim:manage`, `evidence:verify`, `memory:manage`, `dlp:manage`, `dlp:detokenize`.
+- **6 Standard Roles**: `admin`, `security_admin`, `soc_analyst`, `auditor`, `developer`, `viewer`, plus custom roles built from single permissions such as `policies:write`, `review:decide` or `audit:export`.
+- **Checked on Every Request**: The server enforces the role, and endpoints without an assigned permission are closed to members. The workspace owner, the workspace key and API keys have full access.
+- **Invite Links**: Inviting someone creates a link that works once and expires after 7 days. No email is sent, so you share it yourself.
+- **Named Reviewers**: Each approval or rejection of a held message records who decided, when, and the reason they gave.
 
 ### 3. 🆔 SCIM 2.0 Automated Identity Provisioning (`/dashboard/scim`)
 - **RFC 7643 & 7644 Compliant**: Push sync from **Okta**, **Microsoft Entra ID (Azure AD)**, and **OneLogin**.

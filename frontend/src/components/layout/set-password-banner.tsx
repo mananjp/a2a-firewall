@@ -1,7 +1,8 @@
 "use client";
 
-import { useEffect, useState, type FormEvent } from "react";
+import { useState, type FormEvent } from "react";
 import { auth } from "@/lib/api";
+import { useAccess } from "@/components/access";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { useToast } from "@/components/ui/toast";
@@ -9,26 +10,21 @@ import { useToast } from "@/components/ui/toast";
 /** Asks owners whose account has no password to set one, or they cannot sign in again by email. */
 export function SetPasswordBanner() {
   const { toast } = useToast();
-  const [needed, setNeeded] = useState(false);
+  const { me } = useAccess();
+  const [done, setDone] = useState(false);
   const [password, setPassword] = useState("");
   const [saving, setSaving] = useState(false);
 
-  useEffect(() => {
-    auth
-      .me()
-      // An older server does not say, so only an explicit "no" counts
-      .then((r) => setNeeded(r.account.provider === "email" && r.account.has_password === false))
-      .catch(() => {}); // each page reports its own loading errors
-  }, []);
-
-  if (!needed) return null;
+  // An older server does not say, so only an explicit "no" counts
+  const needed = me?.account.provider === "email" && me.account.has_password === false;
+  if (done || !needed) return null;
 
   async function onSubmit(e: FormEvent) {
     e.preventDefault();
     setSaving(true);
     try {
       await auth.setPassword(password);
-      setNeeded(false);
+      setDone(true);
       toast({
         title: "Password set",
         description: "Your workspace key was replaced too. Update any script that used the old one.",

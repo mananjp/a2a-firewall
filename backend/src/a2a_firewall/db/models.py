@@ -203,6 +203,7 @@ class ReviewItem(Base):
     reviewer_notes: Mapped[str | None] = Column(Text, nullable=True)  # type: ignore[assignment]
     review_callback_url: Mapped[str | None] = Column(Text, nullable=True)  # type: ignore[assignment]
     decided_at: Mapped[datetime | None] = Column(DateTime(timezone=True), nullable=True)  # type: ignore[assignment]
+    decided_by: Mapped[str | None] = Column(String, nullable=True)  # type: ignore[assignment]  # email or credential
     expires_at: Mapped[datetime] = Column(DateTime(timezone=True), nullable=False)  # type: ignore[assignment]
     on_expire: Mapped[str | None] = Column(String, default="block")  # type: ignore[assignment]
     created_at: Mapped[datetime | None] = Column(DateTime(timezone=True), default=datetime.utcnow)  # type: ignore[assignment]
@@ -683,6 +684,11 @@ class WorkspaceMember(Base):
     )  # explicit permission grant overrides
     is_active: Mapped[bool] = Column(Boolean, default=True, nullable=False)  # type: ignore[assignment]
     scim_external_id: Mapped[str | None] = Column(String, nullable=True)  # type: ignore[assignment]
+    # A pending invite. Accepting it links the person's account to the workspace.
+    invite_token_hash: Mapped[str | None] = Column(  # type: ignore[assignment]
+        String, nullable=True, unique=True, index=True
+    )
+    invite_expires_at: Mapped[datetime | None] = Column(DateTime(timezone=True), nullable=True)  # type: ignore[assignment]
     created_at: Mapped[datetime | None] = Column(DateTime(timezone=True), default=datetime.utcnow)  # type: ignore[assignment]
     updated_at: Mapped[datetime | None] = Column(  # type: ignore[assignment]
         DateTime(timezone=True), default=datetime.utcnow, onupdate=datetime.utcnow
@@ -910,7 +916,7 @@ class AccountWorkspace(Base):
         nullable=False,
         index=True,
     )
-    role: Mapped[str] = Column(String, default="owner", nullable=False)  # type: ignore[assignment]  # owner | admin | member
+    role: Mapped[str] = Column(String, default="owner", nullable=False)  # type: ignore[assignment]  # owner | member (role in workspace_members)
     created_at: Mapped[datetime | None] = Column(  # type: ignore[assignment]
         DateTime(timezone=True), default=datetime.utcnow
     )

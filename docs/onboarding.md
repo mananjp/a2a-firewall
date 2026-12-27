@@ -45,7 +45,8 @@ Connect your enterprise Identity Provider (**Okta**, **Microsoft Entra ID / Azur
 1. Navigate to **Dashboard &rarr; SCIM Integration** (`/dashboard/scim`).
 2. Generate an encrypted SCIM OAuth Bearer Token.
 3. Configure the SCIM Base URL (`https://your-firewall-domain.com/scim/v2`) and Bearer Token in your IdP application settings.
-4. Verify user synchronization under **Dashboard &rarr; Team & RBAC** (`/dashboard/rbac`).
+4. Verify user synchronization under **Dashboard &rarr; Access & RBAC** (`/dashboard/rbac`).
+5. Single sign-on is not available yet, so synced people join with an invite link. Click the link icon next to their name and send it to them. Removing them in your identity provider ends their access at once.
 
 ---
 
@@ -66,14 +67,26 @@ Every autonomous agent requires a cryptographic identity within its workspace:
 ---
 
 ### Step 3: Configure Role-Based Access Control (RBAC) & Capabilities
-Assign minimum required capabilities to agent personas:
+**People** get a role. Under **Dashboard &rarr; Access & RBAC**, click **Invite Member**, choose the role, and send them the link it creates. The link works once and expires after 7 days.
+
+| Role | What they can do |
+| :--- | :--- |
+| `viewer` | See the dashboard. Cannot open held messages or change anything. |
+| `developer` | Register agents and run simulations. |
+| `auditor` | Read and export logs, and see held messages. Cannot change anything. |
+| `soc_analyst` | Handle alerts, and approve or reject held messages. |
+| `security_admin` | All of the above, plus policies, network rules, retention and compliance. |
+| `admin` | Everything except billing, which belongs to the workspace owner. |
+
+The workspace key and API keys have full access, whatever the role of the person using them. Give them only to services that need them.
+
+**Agents** get the minimum capabilities they need:
 
 | Agent Persona | Recommended Role | Permitted Capabilities |
 | :--- | :--- | :--- |
 | **Supervisor / Planner** | `agent_coordinator` | `task:dispatch`, `delegation:mint`, `tool:read` |
 | **Research Worker** | `worker_read_only` | `tool:search`, `db:select` |
 | **Execution Worker** | `worker_restricted` | `tool:write_sandbox`, `api:post_internal` |
-| **SOC Security Analyst** | `soc_analyst` | `review:approve`, `review:reject`, `quarantine:view` |
 
 ---
 

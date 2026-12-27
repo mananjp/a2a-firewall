@@ -465,7 +465,7 @@ const TEMPLATES = [
 ];
 
 export default function N8nIntegrationPage() {
-  const { apiKey } = useApiKey();
+  const { workspaceKey } = useApiKey();
   const [activeTab, setActiveTab] = useState<"proof" | "config" | "sandbox" | "templates">("proof");
 
   // Config tab state
@@ -952,7 +952,7 @@ export default function N8nIntegrationPage() {
                   <div className="flex items-center gap-2">
                     <input
                       type={showApiKey ? "text" : "password"}
-                      value={apiKey || "agt_live_prod_sample_key_9941a"}
+                      value={workspaceKey || "agt_live_prod_sample_key_9941a"}
                       readOnly
                       className="w-full text-xs font-mono px-3 py-2 rounded-lg bg-surface-sunken border border-hairline text-ink-muted"
                     />
@@ -968,7 +968,7 @@ export default function N8nIntegrationPage() {
                     <Button
                       variant="outline"
                       size="sm"
-                      onClick={() => copyToClipboard(apiKey || "agt_live_prod_sample_key_9941a", "key")}
+                      onClick={() => copyToClipboard(workspaceKey || "agt_live_prod_sample_key_9941a", "key")}
                       className="shrink-0"
                     >
                       {copiedKey === "key" ? <Check className="h-3.5 w-3.5 text-allow" /> : <Copy className="h-3.5 w-3.5" />}

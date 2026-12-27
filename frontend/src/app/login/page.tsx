@@ -16,7 +16,7 @@ type Tab = "signin" | "register" | "apikey";
 
 const DEMO_ROLES = [
   { email: "admin@a2afirewall.dev", label: "Admin (Full Demo)", desc: "Enterprise • All features unlocked", isPrimary: true },
-  { email: "auditor@a2afirewall.dev", label: "Auditor", desc: "Team tier • Read-only review" },
+  { email: "auditor@a2afirewall.dev", label: "Auditor", desc: "Team tier • Own workspace" },
   { email: "trial@a2afirewall.dev", label: "Trial", desc: "Pro tier • Standard bounds" },
   { email: "traffic@a2afirewall.dev", label: "Traffic", desc: "Gateway • Agent mesh" },
 ];
@@ -40,7 +40,7 @@ function LoginFormContent() {
       const res = await auth.login(email, password || undefined);
       toast({
         title: "Authenticated",
-        description: `${res.admin_email} (${(res.account?.tier || "free").toUpperCase()} Tier)`,
+        description: res.account?.email ?? res.admin_email,
         variant: "success",
       });
       router.push(nextUrl);

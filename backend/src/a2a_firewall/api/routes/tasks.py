@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from a2a_firewall.api.deps import get_current_workspace
 from a2a_firewall.db.database import get_db
-from a2a_firewall.db.models import Task, TraceEvent, Violation, Workspace
+from a2a_firewall.db.models import ReviewItem, Task, TraceEvent, Violation, Workspace
 
 router = APIRouter()
 
@@ -153,6 +153,8 @@ async def get_task(
         raise HTTPException(404, "Task not found")
     viols = await db.execute(select(Violation).where(Violation.task_id == task.id))
     violations = viols.scalars().all()
+    held = await db.execute(select(ReviewItem).where(ReviewItem.task_id == task.id))
+    review = held.scalar_one_or_none()
     return {
         "id": str(task.id),
         "decision": task.decision,
@@ -164,6 +166,14 @@ async def get_task(
         "task_type": task.task_type,
         "trace_id": task.trace_id,
         "span_id": task.span_id,
+        "review": {
+            "status": review.status,
+            "decided_by": review.decided_by,
+            "decided_at": review.decided_at.isoformat() if review.decided_at else None,
+            "notes": review.reviewer_notes,
+        }
+        if review
+        else None,
         "violations": [
             {
                 "layer": v.layer,

@@ -13,9 +13,10 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from a2a_firewall.api.access import member_for
 from a2a_firewall.api.deps import get_current_workspace
 from a2a_firewall.core.audit_logger import log_audit_event
 from a2a_firewall.core.security import hash_api_key
@@ -70,6 +71,11 @@ async def get_scim_workspace(
             },
         )
     return ws
+
+
+def _is_true(value: Any) -> bool:
+    """Read a SCIM boolean. Entra ID sends the text "False", which bool() calls true."""
+    return str(value).strip().lower() == "true"
 
 
 def _to_scim_user(m: WorkspaceMember) -> dict[str, Any]:
@@ -185,7 +191,7 @@ async def list_scim_users(
     stmt = select(WorkspaceMember).where(WorkspaceMember.workspace_id == ws.id)
     if filter and "userName eq" in filter:
         target_email = filter.split("userName eq")[-1].strip().strip('"').strip("'")
-        stmt = stmt.where(WorkspaceMember.email == target_email)
+        stmt = stmt.where(func.lower(WorkspaceMember.email) == target_email.lower())
 
     stmt = stmt.offset(max(0, startIndex - 1)).limit(count)
     res = await db.execute(stmt)
@@ -226,7 +232,7 @@ async def create_scim_user(
     name = (
         body.get("displayName") or (body.get("name") or {}).get("formatted") or email.split("@")[0]
     )
-    active = body.get("active", True)
+    active = _is_true(body.get("active", True))
     ext_id = body.get("externalId")
 
     role = "developer"
@@ -234,12 +240,8 @@ async def create_scim_user(
         role = body["roles"][0].get("value", "developer")
 
     # Check if already exists
-    existing = await db.execute(
-        select(WorkspaceMember).where(
-            WorkspaceMember.workspace_id == ws.id, WorkspaceMember.email == email
-        )
-    )
-    m = existing.scalar_one_or_none()
+    email = email.strip().lower()
+    m = await member_for(db, ws.id, email)
 
     if m is not None:
         m.name = name
@@ -336,13 +338,15 @@ async def patch_scim_user(
         val = op.get("value")
         if isinstance(val, dict):
             if "active" in val:
-                m.is_active = bool(val["active"])
+                m.is_active = _is_true(val["active"])
             if "displayName" in val:
                 m.name = val["displayName"]
             if "roles" in val and len(val["roles"]) > 0:
                 m.role = val["roles"][0].get("value", m.role)
         elif op.get("path") == "active":
-            m.is_active = bool(val)
+            m.is_active = _is_true(val)
+        elif op.get("path") == "roles" and isinstance(val, list) and val:
+            m.role = val[0].get("value", m.role)
 
     m.updated_at = datetime.utcnow()
     await db.commit()
@@ -434,7 +438,6 @@ async def generate_scim_token(
         action="scim.token_generated",
         entity_type="scim",
         entity_id=str(tok.id),
-        actor_email=ws.admin_email,
         description=f"Generated SCIM token '{tok.name}'",
         db=db,
     )

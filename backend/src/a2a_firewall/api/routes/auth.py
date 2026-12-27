@@ -7,11 +7,13 @@ Features:
 - GitHub OAuth endpoints:
     - GET /v1/auth/oauth/github/url
     - POST /v1/auth/oauth/github/callback
+- Joining a workspace through an invite link.
 - Backward compatible with existing dev login (DEBUG=true) and production password auth.
 """
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from typing import Any
 
 import httpx
@@ -22,12 +24,20 @@ from pydantic import BaseModel, EmailStr
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from a2a_firewall.api.access import ACCESS_OFF, MEMBER, OWNER, account_access
 from a2a_firewall.api.deps import get_current_account
-from a2a_firewall.core.config import settings
+from a2a_firewall.core.audit_logger import log_audit_event
+from a2a_firewall.core.config import is_demo_email, settings
 from a2a_firewall.core.jwt_auth import create_access_token
-from a2a_firewall.core.security import generate_api_key
+from a2a_firewall.core.security import generate_api_key, hash_api_key
 from a2a_firewall.db.database import get_db
-from a2a_firewall.db.models import Account, AccountWorkspace, Agent, Workspace
+from a2a_firewall.db.models import (
+    Account,
+    AccountWorkspace,
+    Agent,
+    Workspace,
+    WorkspaceMember,
+)
 
 router = APIRouter()
 _ph = PasswordHasher()
@@ -57,6 +67,15 @@ class ChangePasswordRequest(BaseModel):
 
 class SetPasswordRequest(BaseModel):
     new_password: str
+
+
+class InviteRequest(BaseModel):
+    token: str
+
+
+class AcceptInviteRequest(InviteRequest):
+    password: str
+    full_name: str | None = None
 
 
 class OAuthCallbackRequest(BaseModel):
@@ -116,6 +135,13 @@ async def _account_for_email(db: AsyncSession, email: str) -> Account | None:
         .limit(1)
     )
     return result.scalar_one_or_none()
+
+
+def _refuse_for_demo(email: str) -> None:
+    if is_demo_email(email):
+        raise HTTPException(
+            status_code=403, detail="The shared demo account keeps its published password."
+        )
 
 
 def _check_password(stored_hash: str | None, password: str | None) -> None:
@@ -193,12 +219,16 @@ async def _ensure_account_and_link(
         link = AccountWorkspace(
             account_id=account.id,
             workspace_id=ws.id,
-            role="owner",
+            role=OWNER,
         )
         db.add(link)
         await db.flush()
 
-    token = create_access_token(
+    return account, _session_token(account, ws)
+
+
+def _session_token(account: Account, ws: Workspace) -> str:
+    return create_access_token(
         {
             "sub": str(account.id),
             "email": account.email,
@@ -206,7 +236,62 @@ async def _ensure_account_and_link(
             "tier": account.tier,
         }
     )
-    return account, token
+
+
+def _member_login(account: Account, ws: Workspace, message: str) -> dict[str, Any]:
+    """Sign a member in. They never get the workspace key, which has full access."""
+    return {
+        "workspace_id": str(ws.id),
+        "admin_email": ws.admin_email,
+        "api_key": None,
+        "session_token": _session_token(account, ws),
+        "account": {
+            "id": str(account.id),
+            "email": account.email,
+            "full_name": account.full_name,
+            "avatar_url": account.avatar_url,
+            "tier": account.tier,
+        },
+        "message": message,
+    }
+
+
+async def _joined_workspace(db: AsyncSession, account: Account) -> Workspace | None:
+    """The first workspace this account was invited to and may still use."""
+    result = await db.execute(
+        select(AccountWorkspace, Workspace)
+        .join(Workspace, Workspace.id == AccountWorkspace.workspace_id)
+        .where(AccountWorkspace.account_id == account.id, AccountWorkspace.role == MEMBER)
+        .order_by(AccountWorkspace.created_at.asc())
+    )
+    rows: list[tuple[AccountWorkspace, Workspace]] = [(row[0], row[1]) for row in result.all()]
+    for link, ws in rows:
+        if await account_access(db, account, link):
+            return ws
+    if rows:
+        raise HTTPException(status_code=403, detail=ACCESS_OFF)
+    return None
+
+
+async def _pending_invite(db: AsyncSession, token: str) -> tuple[WorkspaceMember, Workspace]:
+    """Find the member an invite token belongs to, and lock it so it is used once."""
+    result = await db.execute(
+        select(WorkspaceMember, Workspace)
+        .join(Workspace, Workspace.id == WorkspaceMember.workspace_id)
+        .where(
+            WorkspaceMember.invite_token_hash == hash_api_key(token),
+            WorkspaceMember.invite_expires_at > datetime.now(UTC),
+            WorkspaceMember.is_active.is_(True),
+        )
+        .with_for_update(of=WorkspaceMember)
+    )
+    row = result.one_or_none()
+    if row is None:
+        raise HTTPException(
+            status_code=404,
+            detail="This invite link is no longer valid. Ask for a new one.",
+        )
+    return row[0], row[1]
 
 
 # ---------------------------------------------------------------------------
@@ -406,6 +491,10 @@ async def login(body: LoginRequest, db: AsyncSession = Depends(get_db)) -> dict[
             or (existing_account.password_hash if existing_account else None),
             body.password,
         )
+    if not ws and existing_account:
+        joined = await _joined_workspace(db, existing_account)
+        if joined:
+            return _member_login(existing_account, joined, f"Signed in to {joined.name}")
     if not ws:
         # Auto-provision new Free tier workspace and account
         if not settings.DEBUG and not body.password:
@@ -475,23 +564,29 @@ async def get_me(
 ) -> dict[str, Any]:
     """Retrieve current account details and affiliated workspaces."""
     own_ws = await _workspace_for_email(db, account.email)
-    has_password = bool(account.password_hash or (own_ws and own_ws.password_hash))
+    has_password = is_demo_email(account.email) or bool(
+        account.password_hash or (own_ws and own_ws.password_hash)
+    )
     result = await db.execute(
-        select(Workspace, AccountWorkspace.role)
+        select(Workspace, AccountWorkspace)
         .join(AccountWorkspace, AccountWorkspace.workspace_id == Workspace.id)
         .where(AccountWorkspace.account_id == account.id)
+        .order_by(AccountWorkspace.created_at.asc())
     )
-    workspaces = [
-        {
-            "id": str(ws.id),
-            "name": ws.name,
-            "admin_email": ws.admin_email,
-            "role": role,
-            "fail_mode": ws.fail_mode,
-            "ips_mode": ws.ips_mode,
-        }
-        for ws, role in result.all()
-    ]
+    workspaces = []
+    for ws, link in result.all():
+        access = await account_access(db, account, link)
+        if access:
+            workspaces.append(
+                {
+                    "id": str(ws.id),
+                    "name": ws.name,
+                    "admin_email": ws.admin_email,
+                    "role": access.role,
+                    "fail_mode": ws.fail_mode,
+                    "ips_mode": ws.ips_mode,
+                }
+            )
     return {
         "account": {
             "id": str(account.id),
@@ -505,6 +600,66 @@ async def get_me(
         },
         "workspaces": workspaces,
     }
+
+
+@router.post("/invite")
+async def view_invite(body: InviteRequest, db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+    """Show who invited you and as what, before joining."""
+    member, ws = await _pending_invite(db, body.token)
+    return {
+        "workspace_name": ws.name,
+        "email": member.email,
+        "name": member.name,
+        "role": member.role,
+        "has_account": await _account_for_email(db, member.email) is not None,
+    }
+
+
+@router.post("/invite/accept")
+async def accept_invite(
+    body: AcceptInviteRequest, db: AsyncSession = Depends(get_db)
+) -> dict[str, Any]:
+    """Join a workspace. New people choose a password; existing users confirm theirs."""
+    member, ws = await _pending_invite(db, body.token)
+    account = await _account_for_email(db, member.email)
+    if account:
+        own_ws = await _workspace_for_email(db, member.email)
+        _check_password(
+            (own_ws.password_hash if own_ws else None) or account.password_hash, body.password
+        )
+    else:
+        _validate_password(body.password)
+        account = Account(
+            email=member.email.strip().lower(),
+            password_hash=_hash_password(body.password),
+            full_name=body.full_name or member.name,
+            tier="free",
+        )
+        db.add(account)
+        await db.flush()
+
+    linked = await db.execute(
+        select(AccountWorkspace.id).where(
+            AccountWorkspace.account_id == account.id, AccountWorkspace.workspace_id == ws.id
+        )
+    )
+    if linked.scalar_one_or_none() is None:
+        db.add(AccountWorkspace(account_id=account.id, workspace_id=ws.id, role=MEMBER))
+    member.invite_token_hash = None
+    member.invite_expires_at = None
+    await db.commit()
+
+    await log_audit_event(
+        workspace_id=ws.id,
+        action="rbac.member_joined",
+        entity_type="member",
+        entity_id=str(member.id),
+        actor_email=account.email,
+        actor_id=str(account.id),
+        description=f"'{account.email}' joined with the role '{member.role}'",
+        db=db,
+    )
+    return _member_login(account, ws, f"Welcome to {ws.name}")
 
 
 @router.get("/oauth/github/url")
@@ -637,6 +792,7 @@ async def change_password(
     body: ChangePasswordRequest, db: AsyncSession = Depends(get_db)
 ) -> dict[str, Any]:
     """Change workspace password. Requires the current password."""
+    _refuse_for_demo(body.email)
     _validate_password(body.new_password)
 
     ws = await _workspace_for_email(db, body.email)
@@ -676,6 +832,7 @@ async def set_password(
 
     Changing an existing password needs the old one: see /change-password.
     """
+    _refuse_for_demo(account.email)
     _validate_password(body.new_password)
     ws = await _workspace_for_email(db, account.email)
     if account.password_hash or (ws and ws.password_hash):

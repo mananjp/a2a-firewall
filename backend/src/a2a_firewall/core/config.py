@@ -5,6 +5,13 @@ from urllib.parse import parse_qs, urlsplit, urlunsplit
 from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+_DEMO_EMAILS = tuple(f"{n}@a2afirewall.dev" for n in ("admin", "auditor", "trial", "traffic"))
+
+
+def is_demo_email(email: str) -> bool:
+    """The demo logins are published, so visitors must not be able to shut each other out."""
+    return email.strip().lower() in _DEMO_EMAILS
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")

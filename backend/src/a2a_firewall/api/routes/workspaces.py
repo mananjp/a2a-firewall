@@ -8,6 +8,8 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from a2a_firewall.api.deps import get_current_workspace
+from a2a_firewall.core.actor import get_actor
+from a2a_firewall.core.rbac_manager import expand
 from a2a_firewall.core.security import generate_api_key
 from a2a_firewall.db.database import get_db
 from a2a_firewall.db.models import Account, Workspace
@@ -45,8 +47,15 @@ async def register_workspace(
 async def get_my_workspace(
     ws: Workspace = Depends(get_current_workspace),
 ) -> dict[str, Any]:
-    """Return the workspace identified by the Bearer token (workspace key)."""
+    """Return the current workspace, and what the caller may do in it."""
+    actor = get_actor()
     return {
+        "access": {
+            "name": actor.name,
+            "kind": actor.kind,
+            "role": actor.role,
+            "permissions": sorted(expand(actor.permissions)),
+        },
         "id": str(ws.id),
         "name": ws.name,
         "admin_email": ws.admin_email,

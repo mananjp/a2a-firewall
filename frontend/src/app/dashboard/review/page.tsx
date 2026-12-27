@@ -1,33 +1,41 @@
 "use client";
 
 import { useState, useCallback } from "react";
+import Link from "next/link";
 import { review } from "@/lib/api";
 import { usePolling } from "@/hooks/use-polling";
 import type { ReviewItem } from "@/lib/types";
+import { useAccess } from "@/components/access";
 import { PageHeader } from "@/components/layout/page-header";
 import { Card } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import { EmptyState } from "@/components/ui/empty-state";
 import { TableSkeleton } from "@/components/ui/skeleton";
-import { MessageJourneyPipeline } from "@/components/pipeline/message-journey-pipeline";
-import {
-  MessageSquare,
-  CheckCircle2,
-  XCircle,
-  Clock,
-  ShieldAlert,
-  BrainCircuit,
-  KeyRound,
-  ArrowRight,
-  Sparkles,
-  Loader2,
-} from "lucide-react";
+import { CheckCircle2, XCircle, Clock, Loader2 } from "lucide-react";
 import { motion, AnimatePresence } from "framer-motion";
+
+// Checks that could not run, as opposed to checks that found something
+const GAPS: Record<string, string> = {
+  semantic_layer_unavailable: "The AI check was unavailable",
+  partial_inspection: "The message is too long to check completely",
+};
+
+function whyHeld(r: ReviewItem): string {
+  const reasons = r.violations.map(
+    (v) => GAPS[v.type] ?? `Found: ${v.type.replaceAll("_", " ")} (${v.severity})`
+  );
+  if (r.policy) reasons.unshift(`The policy "${r.policy}" asks for a review`);
+  if (r.decision_reason) reasons.unshift(r.decision_reason);
+  return reasons.join(". ") || "Its risk score is in the review range";
+}
 
 export default function ReviewQueuePage() {
   const [error, setError] = useState<string | null>(null);
   const [actionLoading, setActionLoading] = useState<string | null>(null);
+  const [notes, setNotes] = useState<Record<string, string>>({});
+  const canDecide = useAccess().can("review:decide");
 
   const {
     data,
@@ -35,16 +43,21 @@ export default function ReviewQueuePage() {
     error: loadErr,
     refresh,
   } = usePolling<ReviewItem[]>(
-    useCallback((_signal) => review.list() as Promise<ReviewItem[]>, []),
+    useCallback((_signal) => review.list(), []),
     4000
+  );
+  const { data: decided, refresh: refreshDecided } = usePolling<ReviewItem[]>(
+    useCallback((_signal) => review.list("decided"), []),
+    15000
   );
 
   async function onDecide(token: string, action: "approve" | "reject") {
     setError(null);
     setActionLoading(token + action);
     try {
-      await review.decide(token, action);
-      await refresh();
+      await review.decide(token, action, notes[token]?.trim() || undefined);
+      refresh();
+      refreshDecided();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to submit review verdict");
     } finally {
@@ -58,7 +71,7 @@ export default function ReviewQueuePage() {
         <PageHeader
           eyebrow="Human-in-the-Loop"
           title="Manual Review Queue"
-          description="Messages landing between the review threshold and block threshold. Requires manual triage and operator authorization."
+          description="Messages held until a person approves or rejects them."
           trailing={loading && data ? <Loader2 size={16} className="text-accent animate-spin" /> : undefined}
         />
         {data && data.length > 0 && (
@@ -80,7 +93,7 @@ export default function ReviewQueuePage() {
         <EmptyState
           icon={<CheckCircle2 size={24} className="text-allow" />}
           title="Nothing waiting on you"
-          description="All autonomous agent traffic is within automatic thresholds. Messages with ambiguous risk scores will appear here for one-click authorization."
+          description="Messages appear here when a policy asks for a review, their risk score is unclear, or a check could not run."
         />
       )}
 
@@ -96,7 +109,7 @@ export default function ReviewQueuePage() {
                 exit={{ opacity: 0, scale: 0.98 }}
                 className="material-panel rounded-xl p-5 border-l-4 border-l-review"
               >
-                <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 pb-4 border-b border-hairline">
+                <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pb-4 border-b border-hairline">
                   <div className="space-y-1">
                     <div className="flex items-center gap-2.5">
                       <Badge variant="review">Review Hold</Badge>
@@ -114,13 +127,20 @@ export default function ReviewQueuePage() {
                   </div>
 
                   {/* Decision Action Buttons */}
-                  <div className="flex items-center gap-2 shrink-0">
+                  {canDecide && <div className="flex items-center gap-2 shrink-0">
+                    <Input
+                      aria-label="Reason for your decision"
+                      placeholder="Reason (optional)"
+                      maxLength={500}
+                      value={notes[r.review_token] ?? ""}
+                      onChange={(e) => setNotes({ ...notes, [r.review_token]: e.target.value })}
+                    />
                     <Button
                       onClick={() => onDecide(r.review_token, "approve")}
                       disabled={actionLoading === r.review_token + "approve"}
                       variant="success"
                       size="sm"
-                      className="gap-1.5 font-mono text-[12px]"
+                      className="gap-1.5 font-mono text-[12px] whitespace-nowrap shrink-0"
                     >
                       <CheckCircle2 size={13} />
                       {actionLoading === r.review_token + "approve" ? "Approving..." : "Approve & Deliver"}
@@ -130,32 +150,87 @@ export default function ReviewQueuePage() {
                       disabled={actionLoading === r.review_token + "reject"}
                       variant="danger"
                       size="sm"
-                      className="gap-1.5 font-mono text-[12px]"
+                      className="gap-1.5 font-mono text-[12px] whitespace-nowrap shrink-0"
                     >
                       <XCircle size={13} />
                       {actionLoading === r.review_token + "reject" ? "Rejecting..." : "Reject & Block"}
                     </Button>
-                  </div>
+                  </div>}
                 </div>
 
-                {/* Pipeline Context */}
-                <div className="mt-4 pt-2">
-                  <div className="text-[11px] font-semibold text-ink-muted uppercase tracking-wider mb-2 flex items-center gap-1.5">
-                    <BrainCircuit size={13} className="text-review" />
-                    <span>Inspection Pipeline Grey-Zone State</span>
+                <dl className="mt-4 grid grid-cols-1 sm:grid-cols-4 gap-3 text-[12px]">
+                  <div className="sm:col-span-2">
+                    <dt className="text-ink-muted">Why it was held</dt>
+                    <dd className="text-ink-primary">{whyHeld(r)}</dd>
                   </div>
-                  <MessageJourneyPipeline
-                    decision="review"
-                    riskScore={0.58}
-                    intentDriftScore={0.62}
-                    animated={false}
-                    className="bg-surface-sunken p-3"
-                  />
+                  <div>
+                    <dt className="text-ink-muted">From and to</dt>
+                    <dd className="text-ink-primary">
+                      {r.sender ?? "Unknown agent"} → {r.receiver ?? "Unknown agent"}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="text-ink-muted">Type and risk score</dt>
+                    <dd className="text-ink-primary">
+                      {r.task_type}, {r.risk_score.toFixed(2)}
+                    </dd>
+                  </div>
+                </dl>
+                <div className="mt-3 text-[12px]">
+                  <div className="text-ink-muted mb-1">Message content</div>
+                  <pre className="max-h-64 overflow-auto rounded-lg border border-hairline bg-surface-sunken p-3 font-mono text-[11.5px] text-ink-primary whitespace-pre-wrap break-words">
+                    {JSON.stringify(r.payload, null, 2)}
+                  </pre>
                 </div>
+
+                {r.trace_id && (
+                  <Link
+                    href={`/dashboard/traces/${r.trace_id}`}
+                    className="mt-3 inline-block text-[12px] font-medium text-accent hover:underline"
+                  >
+                    See every check that ran
+                  </Link>
+                )}
               </motion.div>
             ))}
           </AnimatePresence>
         </div>
+      )}
+
+      {decided && decided.length > 0 && (
+        <Card>
+          <h2 className="text-[14px] font-semibold text-ink-primary mb-3">Recent decisions</h2>
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-[12px]">
+              <thead>
+                <tr className="border-b border-hairline text-ink-muted">
+                  <th className="py-2 pr-4 font-medium">Decision</th>
+                  <th className="py-2 pr-4 font-medium">Decided by</th>
+                  <th className="py-2 pr-4 font-medium">When</th>
+                  <th className="py-2 pr-4 font-medium">Message type</th>
+                  <th className="py-2 font-medium">Reason</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-hairline text-ink-primary">
+                {decided.map((d) => (
+                  <tr key={d.id}>
+                    <td className="py-2 pr-4">
+                      <Badge variant={d.status === "approved" ? "success" : "destructive"}>
+                        {d.status === "approved" ? "Approved" : "Rejected"}
+                      </Badge>
+                    </td>
+                    <td className="py-2 pr-4">{d.decided_by ?? "Not recorded"}</td>
+                    <td className="py-2 pr-4 whitespace-nowrap">
+                      {d.decided_at && new Date(d.decided_at).toLocaleString()}
+                    </td>
+                    <td className="py-2 pr-4 font-mono">{d.task_type}</td>
+                    <td className="py-2">{d.reviewer_notes ?? ""}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </Card>
       )}
     </div>
   );

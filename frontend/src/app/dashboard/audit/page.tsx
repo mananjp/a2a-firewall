@@ -12,6 +12,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { EmptyState } from "@/components/ui/empty-state";
 import { TableSkeleton } from "@/components/ui/skeleton";
+import { useToast } from "@/components/ui/toast";
 import {
   GitFork,
   Download,
@@ -35,6 +36,7 @@ import {
 import { motion } from "framer-motion";
 
 export default function AuditPage() {
+  const { toast } = useToast();
   const [activeTab, setActiveTab] = useState<"system" | "delegation">("system");
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [selectedLogDiff, setSelectedLogDiff] = useState<EnterpriseAuditLogItem | null>(null);
@@ -73,14 +75,16 @@ export default function AuditPage() {
     5000
   );
 
-  function handleDownloadDelegationCsv() {
-    const url = audit.exportCsvUrl(100);
-    window.open(url, "_blank");
-  }
-
-  function handleDownloadSystemAuditCsv() {
-    const url = enterpriseAudit.exportCsvUrl(500);
-    window.open(url, "_blank");
+  async function handleDownload(save: () => Promise<void>) {
+    try {
+      await save();
+    } catch (err) {
+      toast({
+        title: "Could not export the file",
+        description: err instanceof Error ? err.message : "Unknown error",
+        variant: "error",
+      });
+    }
   }
 
   async function handleSeedDemo() {
@@ -108,7 +112,7 @@ export default function AuditPage() {
         <div className="flex items-center gap-2">
           {activeTab === "system" ? (
             <Button
-              onClick={handleDownloadSystemAuditCsv}
+              onClick={() => handleDownload(enterpriseAudit.exportCsv)}
               variant="outline"
               size="sm"
               className="gap-2 font-mono text-[12px]"
@@ -129,7 +133,7 @@ export default function AuditPage() {
                 {seeding ? "Simulating..." : "Generate Demo Chain"}
               </Button>
               <Button
-                onClick={handleDownloadDelegationCsv}
+                onClick={() => handleDownload(audit.exportCsv)}
                 variant="outline"
                 size="sm"
                 className="gap-2 font-mono text-[12px]"

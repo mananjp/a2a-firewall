@@ -214,6 +214,8 @@ async def security_and_rate_limit_middleware(request: Request, call_next: Any) -
         "/v1/workspaces/register",
         "/v1/auth/register",
         "/v1/auth/login",
+        "/v1/auth/invite",
+        "/v1/auth/invite/accept",
         "/v1/auth/oauth/github/url",
         "/v1/auth/oauth/github/callback",
         "/v1/network/my-ip",

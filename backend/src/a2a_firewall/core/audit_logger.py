@@ -13,6 +13,7 @@ from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from a2a_firewall.core.actor import get_actor
 from a2a_firewall.db.models import AuditLog
 
 logger = logging.getLogger(__name__)
@@ -22,9 +23,9 @@ async def log_audit_event(
     workspace_id: uuid.UUID,
     action: str,
     entity_type: str,
-    actor_email: str = "admin@system.local",
+    actor_email: str | None = None,
     actor_id: str | None = None,
-    actor_type: str = "user",
+    actor_type: str | None = None,
     entity_id: str | None = None,
     description: str | None = None,
     diff: dict[str, Any] | None = None,
@@ -33,16 +34,23 @@ async def log_audit_event(
     status: str = "success",
     db: AsyncSession | None = None,
 ) -> AuditLog | None:
-    """Create and persist an enterprise audit log entry."""
+    """Create and persist an enterprise audit log entry.
+
+    Without an explicit actor, the entry is credited to whoever sent the request.
+    """
     if db is None:
         return None
+    if actor_email is None:
+        actor = get_actor()
+        actor_email, actor_type = actor.name, actor.kind
+        actor_id = str(actor.account_id) if actor.account_id else None
 
     try:
         audit_entry = AuditLog(
             workspace_id=workspace_id,
             actor_id=actor_id,
             actor_email=actor_email,
-            actor_type=actor_type,
+            actor_type=actor_type or "user",
             action=action,
             entity_type=entity_type,
             entity_id=entity_id,

@@ -6,7 +6,7 @@ import uuid
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
 
 from a2a_firewall.api.deps import (
     get_current_workspace,
@@ -15,7 +15,7 @@ from a2a_firewall.api.deps import (
 from a2a_firewall.core.config import settings
 from a2a_firewall.core.jwt_auth import create_access_token
 from a2a_firewall.core.security import derive_workspace_signing_seed, hash_api_key
-from a2a_firewall.db.models import AccountWorkspace, Workspace
+from a2a_firewall.db.models import Account, AccountWorkspace, Workspace, WorkspaceMember
 from a2a_firewall.main import lifespan
 
 
@@ -124,22 +124,47 @@ async def test_jwt_x_workspace_id_allowed_when_valid_member(
                 workspace_id=workspace_b.id,
                 role="member",
             )
+        elif "FROM accounts" in sql:
+            res.scalar_one_or_none.return_value = Account(
+                id=account_a_id, email="alice@tenant-a.com"
+            )
+        elif "FROM workspace_members" in sql:
+            res.scalar_one_or_none.return_value = WorkspaceMember(
+                workspace_id=workspace_b.id, role="viewer", permissions=[], is_active=True
+            )
         elif "WHERE workspaces.id" in sql:
             res.scalar_one_or_none.return_value = workspace_b
         return res
 
     mock_db.execute.side_effect = mock_execute
 
-    resolved = await get_current_workspace(
-        authorization=f"Bearer {token_account_a}",
-        x_session_token=None,
-        x_workspace_key=None,
-        x_workspace_id=str(workspace_b.id),
-        db=mock_db,
-    )
+    async def open_as_member(method: str) -> Workspace:
+        return await get_current_workspace(
+            authorization=f"Bearer {token_account_a}",
+            x_session_token=None,
+            x_workspace_key=None,
+            x_workspace_id=str(workspace_b.id),
+            db=mock_db,
+            request=Request(
+                {
+                    "type": "http",
+                    "method": method,
+                    "path": "/v1/policies",
+                    "query_string": b"",
+                    "headers": [],
+                    "server": ("test", 80),
+                }
+            ),
+        )
 
+    resolved = await open_as_member("GET")
     assert resolved.id == workspace_b.id
     assert resolved.name == "Workspace B (Victim)"
+
+    # Belonging to the workspace is not enough to change it
+    with pytest.raises(HTTPException) as exc_info:
+        await open_as_member("POST")
+    assert exc_info.value.status_code == 403
 
 
 @pytest.mark.asyncio
@@ -211,12 +236,20 @@ async def test_jwt_revoked_claim_falls_through_to_owned_workspace(
         res = MagicMock()
         if "WHERE workspaces.api_key_hash" in sql:
             res.scalar_one_or_none.return_value = None
-        elif "FROM account_workspaces" in sql and "JOIN" not in sql:
+        elif "FROM account_workspaces" in sql and "ORDER BY" not in sql:
             # Direct check for workspace_b membership -> not a member
             res.scalar_one_or_none.return_value = None
-        elif "JOIN account_workspaces" in sql:
-            # 3c Join fallback to user's first workspace
-            res.scalars.return_value.first.return_value = workspace_a
+        elif "FROM account_workspaces" in sql:
+            # Fallback to the user's first workspace
+            res.scalar_one_or_none.return_value = AccountWorkspace(
+                account_id=account_a_id, workspace_id=workspace_a.id, role="owner"
+            )
+        elif "FROM accounts" in sql:
+            res.scalar_one_or_none.return_value = Account(
+                id=account_a_id, email="alice@tenant-a.com"
+            )
+        elif "WHERE workspaces.id" in sql:
+            res.scalar_one_or_none.return_value = workspace_a
         else:
             res.scalar_one_or_none.return_value = None
             res.scalars.return_value.first.return_value = None
