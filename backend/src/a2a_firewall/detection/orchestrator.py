@@ -124,6 +124,32 @@ def _blocked_without_task(
     }
 
 
+async def refuse_unknown_receiver(
+    request_data: dict[str, Any], problem: str, sender: Any, workspace: Any, db: AsyncSession
+) -> dict[str, Any]:
+    """Block a message for someone who is not an agent of the workspace.
+
+    A block, not an error: some callers let a message pass when the firewall fails. A
+    Task needs a receiver, so only telemetry records it.
+    """
+    start = time.monotonic()
+    violations = [
+        {
+            "layer": "rule",
+            "violation_type": "unknown_receiver",
+            "severity": "high",
+            "details": {"receiver": request_data["receiver_agent_id"][:100], "hint": problem},
+        }
+    ]
+    trace_id = cast(str, request_data.get("trace_id") or uuid.uuid4().hex)
+    result = _blocked_without_task(request_data, "permission_denied", violations, trace_id)
+    request_data = {**request_data, "receiver_agent_id": None}
+    await _emit_telemetry(
+        result, request_data, sender, workspace, db, start, [], violations=violations
+    )
+    return result
+
+
 async def run_inspection(
     request_data: dict[str, Any], sender: Any, workspace: Any, db: AsyncSession
 ) -> dict[str, Any]:
@@ -340,7 +366,10 @@ async def run_inspection(
                 expected_hash = compute_message_hash(
                     request_data.get("payload", {}),
                     str(sender.id),
-                    str(request_data.get("receiver_agent_id", "")),
+                    str(
+                        request_data.get("_signed_receiver")
+                        or request_data.get("receiver_agent_id", "")
+                    ),
                     ts,
                 )
                 if expected_hash != sender_message_hash:
@@ -1156,9 +1185,7 @@ async def _emit_telemetry(
         event_type=event_type,
         workspace_id=workspace.id,
         sender_agent_id=sender.id,
-        receiver_agent_id=uuid.UUID(
-            request_data.get("receiver_agent_id", "00000000-0000-0000-0000-000000000000")
-        ),
+        receiver_agent_id=as_uuid(request_data.get("receiver_agent_id")),
         task_type=request_data.get("task_type"),
         decision=result.get("decision"),
         risk_score=result.get("risk_score", 0.0),
