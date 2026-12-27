@@ -100,7 +100,7 @@ async def remove_framework(
         "compliance.pack_removed",
         "compliance_pack",
         body.framework,
-        f"Removed the {body.framework} rules ({result['removed']} deleted)",
+        f"Removed the {body.framework} rules ({result['removed']})",
         result,
     )
     await db.commit()
@@ -132,6 +132,7 @@ async def list_compliance_rules(
     query = select(PolicyRule).where(
         PolicyRule.workspace_id == ws.id,
         PolicyRule.framework_tag.isnot(None),
+        PolicyRule.is_active.is_(True),
     )
     if framework:
         query = query.where(PolicyRule.framework_tag == framework)
@@ -332,7 +333,9 @@ async def export_compliance_bundle(
     from a2a_firewall.db.models import AuditLog
 
     # 1. Rules
-    rules_res = await db.execute(select(PolicyRule).where(PolicyRule.workspace_id == ws.id))
+    rules_res = await db.execute(
+        select(PolicyRule).where(PolicyRule.workspace_id == ws.id, PolicyRule.is_active.is_(True))
+    )
     rules = rules_res.scalars().all()
 
     # 2. Violations
@@ -385,7 +388,12 @@ def _framework_rule_types(framework: str) -> set[str]:
             "high_value_transaction",
             "suspicious_beneficiary",
         },
-        "DPDP": {"pii_exposure_aadhaar", "pii_exposure_email", "pii_exposure_phone"},
+        "DPDP": {
+            "pii_exposure_aadhaar",
+            "pii_exposure_indian_pan",
+            "pii_exposure_email",
+            "pii_exposure_phone",
+        },
         "HIPAA": {
             "pii_exposure_ssn",
             "pii_exposure_medical_record_number",

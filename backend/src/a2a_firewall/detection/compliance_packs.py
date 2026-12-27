@@ -2,14 +2,15 @@
 
 Supported frameworks:
   - RBI (Reserve Bank of India): blocks unmasked account numbers / PAN
-  - DPDP (Digital Personal Data Protection Act, India): flags cross-border PII transfer
+  - DPDP (Digital Personal Data Protection Act, India): blocks Aadhaar numbers, flags other PII
   - HIPAA (US healthcare): blocks PHI-pattern payloads
   - PCI-DSS: blocks unmasked card numbers (Luhn-validated)
-  - GDPR (EU): flags personal data processing without consent
+  - GDPR (EU): blocks IBANs, flags contact data
   - CCPA (California Consumer Privacy Act): flags PII exposure
 
 Each pack is a set of policy rules installed into the existing `policy_rules`
-table with a `framework_tag` column for traceability.
+table with a `framework_tag` column for traceability. `_pii_check` applies to payloads
+that contain one of these kinds of data (see `pii_patterns`).
 """
 
 from __future__ import annotations
@@ -18,7 +19,7 @@ import logging
 import uuid
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from a2a_firewall.db.models import ComplianceRulePack, PolicyRule
@@ -50,7 +51,7 @@ COMPLIANCE_PACKS: dict[str, list[dict[str, Any]]] = {
         },
         {
             "name": "RBI: Flag High-Value Cross-Border Transfer",
-            "description": "Flag wire transfers exceeding ₹50,000 to non-domestic accounts.",
+            "description": "Hold transfers above ₹50,000 to another country for review: the payload has an amount, and a country other than India or an IBAN.",
             "priority": 10,
             "action": "review",
             "block_reason": "RBI compliance: high-value cross-border transfer requires review",
@@ -59,12 +60,12 @@ COMPLIANCE_PACKS: dict[str, list[dict[str, Any]]] = {
     ],
     "DPDP": [
         {
-            "name": "DPDP: Flag Cross-Border PII Transfer",
-            "description": "Flag tasks transferring personal data (Aadhaar, PAN, email, phone) outside declared jurisdiction without consent flag.",
+            "name": "DPDP: Flag Personal Data",
+            "description": "Hold tasks containing a PAN, email address or phone number for review.",
             "priority": 5,
             "action": "review",
-            "block_reason": "DPDP compliance: cross-border personal data transfer without consent",
-            "condition_expr": {"_pii_check": "aadhaar"},
+            "block_reason": "DPDP compliance: personal data requires review",
+            "condition_expr": {"_pii_check": ["indian_pan", "email", "phone"]},
         },
         {
             "name": "DPDP: Block Aadhaar Exposure",
@@ -111,8 +112,8 @@ COMPLIANCE_PACKS: dict[str, list[dict[str, Any]]] = {
             "condition_expr": {"_pii_check": "credit_card"},
         },
         {
-            "name": "PCI-DSS: Block Card Number with IBAN",
-            "description": "Block tasks containing IBAN numbers alongside card data.",
+            "name": "PCI-DSS: Block IBAN",
+            "description": "Block tasks containing IBAN numbers.",
             "priority": 5,
             "action": "block",
             "block_reason": "PCI-DSS compliance: IBAN detected in payload",
@@ -126,7 +127,7 @@ COMPLIANCE_PACKS: dict[str, list[dict[str, Any]]] = {
             "priority": 15,
             "action": "review",
             "block_reason": "GDPR compliance: personal contact data detected",
-            "condition_expr": {"_pii_check": "email"},
+            "condition_expr": {"_pii_check": ["email", "phone"]},
         },
         {
             "name": "GDPR: Block IBAN Exposure",
@@ -152,7 +153,7 @@ COMPLIANCE_PACKS: dict[str, list[dict[str, Any]]] = {
             "priority": 15,
             "action": "review",
             "block_reason": "CCPA compliance: consumer PII detected",
-            "condition_expr": {"_pii_check": "email"},
+            "condition_expr": {"_pii_check": ["email", "phone"]},
         },
     ],
 }
@@ -191,8 +192,7 @@ async def apply_compliance_pack(
 ) -> dict[str, Any]:
     """Install the compliance rule pack for a given framework.
 
-    Inserts the policy rules into the policy_rules table with a framework_tag.
-    Skips rules that already exist for this workspace+framework.
+    Adds the rules of the pack that the workspace doesn't have yet.
 
     Returns summary of installed rules. The caller records the change and commits.
     """
@@ -200,44 +200,28 @@ async def apply_compliance_pack(
     if pack_rules is None:
         return {"error": f"Unknown framework: {framework}", "installed": 0}
 
-    installed = 0
-    skipped = 0
-
-    for rule_def in pack_rules:
-        # Check if already installed
-        existing = await db.execute(
-            select(PolicyRule).where(
-                PolicyRule.workspace_id == workspace_id,
-                PolicyRule.name == rule_def["name"],
-                PolicyRule.framework_tag == framework,
-            )
+    present = await db.scalars(
+        select(PolicyRule.name).where(
+            PolicyRule.workspace_id == workspace_id,
+            PolicyRule.framework_tag == framework,
+            PolicyRule.is_active.is_(True),
         )
-        if existing.scalar_one_or_none():
-            skipped += 1
-            continue
-
-        rule = PolicyRule(
-            workspace_id=workspace_id,
-            priority=rule_def["priority"],
-            name=rule_def["name"],
-            description=rule_def.get("description"),
-            action=rule_def["action"],
-            block_reason=rule_def.get("block_reason"),
-            condition_expr=rule_def.get("condition_expr"),
-            is_active=True,
-            framework_tag=framework,
-        )
-        db.add(rule)
-        installed += 1
+    )
+    names = set(present.all())
+    missing = [rule for rule in pack_rules if rule["name"] not in names]
+    db.add_all(
+        PolicyRule(workspace_id=workspace_id, framework_tag=framework, is_active=True, **rule)
+        for rule in missing
+    )
 
     # Record in compliance_rule_packs table
-    existing_pack = await db.execute(
+    existing_pack = await db.scalars(
         select(ComplianceRulePack).where(
             ComplianceRulePack.workspace_id == workspace_id,
             ComplianceRulePack.framework == framework,
         )
     )
-    if not existing_pack.scalar_one_or_none():
+    if not existing_pack.first():
         db.add(
             ComplianceRulePack(
                 workspace_id=workspace_id,
@@ -250,8 +234,8 @@ async def apply_compliance_pack(
 
     return {
         "framework": framework,
-        "installed": installed,
-        "skipped": skipped,
+        "installed": len(missing),
+        "skipped": len(pack_rules) - len(missing),
         "total_rules": len(pack_rules),
     }
 
@@ -261,28 +245,27 @@ async def remove_compliance_pack(
     framework: str,
     db: AsyncSession,
 ) -> dict[str, Any]:
-    """Remove all policy rules for a given framework. The caller records it and commits."""
-    result = await db.execute(
-        select(PolicyRule).where(
+    """Switch off all policy rules for a given framework. The caller records it and commits.
+
+    The rules stay in the database, because the messages they stopped refer to them.
+    """
+    switched_off = await db.scalars(
+        update(PolicyRule)
+        .where(
             PolicyRule.workspace_id == workspace_id,
             PolicyRule.framework_tag == framework,
+            PolicyRule.is_active.is_(True),
         )
+        .values(is_active=False)
+        .returning(PolicyRule.id)
     )
-    rules = result.scalars().all()
-    count = len(rules)
-    for rule in rules:
-        await db.delete(rule)
-
-    # Remove pack record
-    pack_result = await db.execute(
-        select(ComplianceRulePack).where(
+    count = len(switched_off.all())
+    await db.execute(
+        delete(ComplianceRulePack).where(
             ComplianceRulePack.workspace_id == workspace_id,
             ComplianceRulePack.framework == framework,
         )
     )
-    pack = pack_result.scalar_one_or_none()
-    if pack:
-        await db.delete(pack)
 
     return {"framework": framework, "removed": count}
 

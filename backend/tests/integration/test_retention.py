@@ -74,7 +74,7 @@ class Archive:
             "task_id": str(uuid.uuid4()),
             "receiver_agent_id": self.b["agent_id"],
             "task_type": kind,
-            "payload": {"note": f"{NOTE[kind]} Call me on 98200 12345"},
+            "payload": {"note": f"{NOTE[kind]} The folder is number 98200"},
             **extra,
         }
         r = self.http.post(

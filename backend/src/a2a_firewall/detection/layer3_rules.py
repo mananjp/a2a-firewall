@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from a2a_firewall.core.anti_pentest import check_anti_pentest
 from a2a_firewall.db.models import PolicyRule
 from a2a_firewall.detection.attack_patterns import find_attacks, searchable_text
+from a2a_firewall.detection.pii_patterns import scan_all_pii
 
 # Agent capabilities mapped to allowed task_type values
 AGENT_CAPABILITY_TASKS: dict[str, list[str]] = {
@@ -290,8 +291,11 @@ async def run_rules(
         .order_by(PolicyRule.priority)
     )
     rules = result.scalars().all()
+    personal_data: set[str] = set()
+    if any(set(rule.condition_expr or {}) & _CONTENT_CONDITIONS for rule in rules):
+        personal_data = {match.pattern_type for match in scan_all_pii(searchable_text(payload))}
     for rule in rules:
-        if not _rule_matches(rule, request_data, sender):
+        if not _rule_matches(rule, request_data, sender, personal_data):
             continue
         matched_rule_id = str(rule.id)
         matched_rule_action = rule.action if rule.action else None
@@ -315,18 +319,44 @@ async def run_rules(
     }
 
 
-def _rule_matches(rule: Any, request_data: dict[str, Any], sender: Any) -> bool:
+# Conditions of the compliance packs, on what the payload contains
+_CONTENT_CONDITIONS = {"_pii_check", "_compliance_check"}
+
+
+def _rule_matches(
+    rule: Any, request_data: dict[str, Any], sender: Any, personal_data: set[str]
+) -> bool:
+    """Whether a rule applies. ``personal_data``: the kinds of it in the payload."""
     if rule.sender_id and str(rule.sender_id) != str(sender.id):
         return False
     if rule.task_type and rule.task_type != request_data.get("task_type"):
         return False
-    if rule.condition_expr:
-        for key, val in rule.condition_expr.items():
+    for key, val in (rule.condition_expr or {}).items():
+        if key == "_pii_check":
+            applies = bool(personal_data.intersection(val if isinstance(val, list) else [val]))
+        elif key == "_compliance_check":
+            applies = val == "rbi_cross_border" and _is_large_transfer_abroad(
+                request_data.get("payload"), personal_data
+            )
+        else:
             actual = request_data.get(key)
-            if (
-                actual is None
-                or (isinstance(val, list) and actual not in val)
-                or (not isinstance(val, list) and actual != val)
-            ):
-                return False
+            applies = actual is not None and (
+                actual in val if isinstance(val, list) else actual == val
+            )
+        if not applies:
+            return False
     return True
+
+
+def _is_large_transfer_abroad(payload: Any, personal_data: set[str]) -> bool:
+    """More than 50,000, to a country other than India or to an IBAN (India has none)."""
+    if not isinstance(payload, dict):
+        return False
+    try:
+        large = float(payload.get("amount") or 0) > 50_000
+    except (ValueError, TypeError):
+        return False
+    country = next((v for k, v in payload.items() if k.lower().endswith("country") and v), "IN")
+    return large and (
+        str(country).strip().upper() not in ("IN", "IND", "INDIA") or "iban" in personal_data
+    )
