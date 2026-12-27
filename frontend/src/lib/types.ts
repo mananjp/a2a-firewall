@@ -58,6 +58,16 @@ export interface Agent {
   workspace_id?: string;
 }
 
+/** Whether one agent may send tasks of one type (null: any) to another. */
+export interface AgentPermission {
+  id: string;
+  sender_id: string;
+  receiver_id: string;
+  receiver_name: string;
+  task_type: string | null;
+  allowed: boolean;
+}
+
 export interface AgentWithKey extends Agent {
   api_key: string;
 }

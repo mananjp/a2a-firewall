@@ -5,12 +5,13 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from a2a_firewall.api.deps import get_current_agent, get_current_workspace
 from a2a_firewall.core.audit_logger import add_audit_entry
 from a2a_firewall.core.security import generate_api_key
+from a2a_firewall.core.workflow_quarantine import as_uuid
 from a2a_firewall.db.database import get_db
 from a2a_firewall.db.models import Agent, AgentPermission, Workspace
 
@@ -99,6 +100,33 @@ class PermissionCreate(BaseModel):
     allowed: bool = True
 
 
+def _permission(perm: AgentPermission) -> dict[str, Any]:
+    return {
+        "id": str(perm.id),
+        "sender_id": str(perm.sender_id),
+        "receiver_id": str(perm.receiver_id),
+        "task_type": perm.task_type,
+        "allowed": bool(perm.allowed),
+    }
+
+
+@router.get("/{agent_id}/permissions")
+async def list_permissions(
+    agent_id: str,
+    ws: Workspace = Depends(get_current_workspace),
+    db: AsyncSession = Depends(get_db),
+) -> list[dict[str, Any]]:
+    """List what `agent_id` may send to which agents, and what not."""
+    sender = await _find_agent(agent_id, ws, db)
+    found = await db.execute(
+        select(AgentPermission, Agent.name)
+        .join(Agent, Agent.id == AgentPermission.receiver_id)
+        .where(AgentPermission.workspace_id == ws.id, AgentPermission.sender_id == sender.id)
+        .order_by(Agent.name, AgentPermission.created_at)
+    )
+    return [{**_permission(perm), "receiver_name": name} for perm, name in found.tuples()]
+
+
 @router.post("/{agent_id}/permissions")
 async def create_permission(
     agent_id: str,
@@ -106,14 +134,27 @@ async def create_permission(
     ws: Workspace = Depends(get_current_workspace),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    """Grant or deny permission for `agent_id` to send to `receiver_id`."""
+    """Grant or deny permission for `agent_id` to send to `receiver_id`.
+
+    This replaces an earlier decision about the same task type, or without one, about any.
+    """
     sender = await _find_agent(agent_id, ws, db)
     receiver = await _find_agent(body.receiver_id, ws, db)
+    await db.execute(
+        delete(AgentPermission).where(
+            AgentPermission.workspace_id == ws.id,
+            AgentPermission.sender_id == sender.id,
+            AgentPermission.receiver_id == receiver.id,
+            AgentPermission.task_type == body.task_type
+            if body.task_type
+            else AgentPermission.task_type.is_(None),
+        )
+    )
     perm = AgentPermission(
         workspace_id=ws.id,
         sender_id=sender.id,
         receiver_id=receiver.id,
-        task_type=body.task_type,
+        task_type=body.task_type or None,
         allowed=body.allowed,
     )
     db.add(perm)
@@ -129,13 +170,45 @@ async def create_permission(
         {"receiver_id": body.receiver_id, "task_type": perm.task_type, "allowed": perm.allowed},
     )
     await db.commit()
-    return {
-        "id": str(perm.id),
-        "sender_id": str(perm.sender_id),
-        "receiver_id": str(perm.receiver_id),
-        "task_type": perm.task_type,
-        "allowed": perm.allowed,
-    }
+    return _permission(perm)
+
+
+@router.delete("/{agent_id}/permissions/{permission_id}")
+async def delete_permission(
+    agent_id: str,
+    permission_id: str,
+    ws: Workspace = Depends(get_current_workspace),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, str]:
+    """Remove a permission. The workspace's default applies again."""
+    sender = await _find_agent(agent_id, ws, db)
+    perm = await db.scalar(
+        select(AgentPermission).where(
+            AgentPermission.id == as_uuid(permission_id),
+            AgentPermission.workspace_id == ws.id,
+            AgentPermission.sender_id == sender.id,
+        )
+    )
+    if perm is None:
+        raise HTTPException(404, "Permission not found")
+    receiver = await db.get(Agent, perm.receiver_id)
+    await db.delete(perm)
+    add_audit_entry(
+        db,
+        ws,
+        "agent.permission_removed",
+        "agent",
+        sender.id,
+        f"Removed what was set for {perm.task_type or 'any'} tasks from '{sender.name}' to "
+        f"'{receiver.name if receiver else perm.receiver_id}'",
+        {
+            "receiver_id": str(perm.receiver_id),
+            "task_type": perm.task_type,
+            "allowed": perm.allowed,
+        },
+    )
+    await db.commit()
+    return {"deleted": permission_id}
 
 
 @router.post("/{agent_id}/suspend")

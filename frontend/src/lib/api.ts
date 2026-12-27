@@ -1,5 +1,6 @@
 import type {
   Agent,
+  AgentPermission,
   AgentWithKey,
   ApiKeyItem,
   FirewallResponse,
@@ -320,17 +321,18 @@ export const agents = {
     request<{ id: string; api_key: string }>(`/v1/agents/${id}/rotate-key`, {
       method: "POST",
     }),
+  permissions: (agentId: string) =>
+    request<AgentPermission[]>(`/v1/agents/${agentId}/permissions`),
+  removePermission: (agentId: string, permissionId: string) =>
+    request<{ deleted: string }>(`/v1/agents/${agentId}/permissions/${permissionId}`, {
+      method: "DELETE",
+    }),
+  /** Replaces what was decided for the same receiver and task type before. */
   createPermission: (
     agentId: string,
     body: { receiver_id: string; task_type?: string; allowed?: boolean }
   ) =>
-    request<{
-      id: string;
-      sender_id: string;
-      receiver_id: string;
-      task_type: string | null;
-      allowed: boolean;
-    }>(`/v1/agents/${agentId}/permissions`, {
+    request<Omit<AgentPermission, "receiver_name">>(`/v1/agents/${agentId}/permissions`, {
       method: "POST",
       body: JSON.stringify(body),
     }),

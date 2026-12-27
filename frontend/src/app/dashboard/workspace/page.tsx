@@ -117,11 +117,13 @@ export default function WorkspacePage() {
                       onChange={e => { setFailMode(e.target.value); setDirty(true); }}
                       className="h-9 w-full rounded-md border border-border bg-surface-elevated px-3 text-[13px] text-foreground focus:outline-none focus:ring-2 focus:ring-accent/30 focus:border-accent transition-colors duration-150"
                     >
-                      <option value="closed">Closed (block by default)</option>
-                      <option value="open">Open (allow by default)</option>
+                      <option value="closed">Closed (hold for review)</option>
+                      <option value="open">Open (let it pass)</option>
                     </select>
                     <p className="mt-1.5 text-[11.5px] leading-relaxed text-muted-foreground">
-                      {failMode === "closed" ? "All unconfigured sender-receiver pairs are blocked." : "All unconfigured pairs are allowed."}
+                      {failMode === "closed"
+                        ? "A message waits for a person when the language model that should check it can't be reached."
+                        : "A message that passes the other checks goes through when the language model can't be reached."}
                     </p>
                   </div>
                   <div>
