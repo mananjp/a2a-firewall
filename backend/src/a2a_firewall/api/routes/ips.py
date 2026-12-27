@@ -73,13 +73,13 @@ async def set_ips_mode(
 
 @router.post("/agents/{agent_id}/reinstate")
 async def reinstate_agent(
-    agent_id: str,
+    agent_id: uuid.UUID,
     ws: Workspace = Depends(get_current_workspace),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     """Admin-only action to lift an auto-suspension and reset violation counters."""
     result = await db.execute(
-        select(Agent).where(Agent.id == uuid.UUID(agent_id), Agent.workspace_id == ws.id)
+        select(Agent).where(Agent.id == agent_id, Agent.workspace_id == ws.id)
     )
     agent = result.scalar_one_or_none()
     if not agent:
@@ -113,21 +113,21 @@ async def reinstate_agent(
 
 @router.get("/agents/{agent_id}/violation-counts")
 async def get_agent_violation_counts(
-    agent_id: str,
+    agent_id: uuid.UUID,
     ws: Workspace = Depends(get_current_workspace),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     """Return current violation window counts for an agent."""
     result = await db.execute(
-        select(Agent).where(Agent.id == uuid.UUID(agent_id), Agent.workspace_id == ws.id)
+        select(Agent).where(Agent.id == agent_id, Agent.workspace_id == ws.id)
     )
     if not result.scalar_one_or_none():
         raise HTTPException(404, "Agent not found")
 
     counter = get_violation_counter()
-    counts = counter.get_counts(agent_id)
+    counts = counter.get_counts(str(agent_id))
     return {
-        "agent_id": agent_id,
+        "agent_id": str(agent_id),
         **counts,
         "auto_suspend_threshold": counter.critical_threshold,
         "window_seconds": counter.window_seconds,

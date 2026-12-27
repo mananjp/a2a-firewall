@@ -141,13 +141,11 @@ async def trace_events(
 
 @router.get("/{task_id}")
 async def get_task(
-    task_id: str,
+    task_id: uuid.UUID,
     ws: Workspace = Depends(get_current_workspace),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    result = await db.execute(
-        select(Task).where(Task.id == uuid.UUID(task_id), Task.workspace_id == ws.id)
-    )
+    result = await db.execute(select(Task).where(Task.id == task_id, Task.workspace_id == ws.id))
     task = result.scalar_one_or_none()
     if not task:
         raise HTTPException(404, "Task not found")
@@ -188,7 +186,7 @@ async def get_task(
 
 @router.get("/{task_id}/lineage")
 async def task_lineage(
-    task_id: str,
+    task_id: uuid.UUID,
     ws: Workspace = Depends(get_current_workspace),
     db: AsyncSession = Depends(get_db),
 ) -> list[dict[str, Any]]:
@@ -200,7 +198,7 @@ async def task_lineage(
     # Tenant isolation: confirm the task belongs to this workspace before
     # walking the lineage. The CTE itself also filters by workspace_id.
     task_check = await db.execute(
-        select(Task.id).where(Task.id == uuid.UUID(task_id), Task.workspace_id == ws.id)
+        select(Task.id).where(Task.id == task_id, Task.workspace_id == ws.id)
     )
     if task_check.scalar_one_or_none() is None:
         raise HTTPException(404, "Task not found")

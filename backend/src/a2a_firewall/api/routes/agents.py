@@ -276,14 +276,9 @@ async def get_inventory(
     """Get an agent's software inventory."""
     from a2a_firewall.db.models import AgentSoftwareInventory
 
-    agent_res = await db.execute(
-        select(Agent).where(Agent.id == uuid.UUID(agent_id), Agent.workspace_id == ws.id)
-    )
-    if not agent_res.scalar_one_or_none():
-        raise HTTPException(404, "Agent not found")
-
+    agent = await _find_agent(agent_id, ws, db)
     result = await db.execute(
-        select(AgentSoftwareInventory).where(AgentSoftwareInventory.agent_id == uuid.UUID(agent_id))
+        select(AgentSoftwareInventory).where(AgentSoftwareInventory.agent_id == agent.id)
     )
     components = result.scalars().all()
     return {
@@ -311,14 +306,9 @@ async def scan_agent_vulnerabilities(
     from a2a_firewall.db.models import AgentSoftwareInventory
     from a2a_firewall.detection.cve_lookup import match_component
 
-    agent_res = await db.execute(
-        select(Agent).where(Agent.id == uuid.UUID(agent_id), Agent.workspace_id == ws.id)
-    )
-    if not agent_res.scalar_one_or_none():
-        raise HTTPException(404, "Agent not found")
-
+    agent = await _find_agent(agent_id, ws, db)
     result = await db.execute(
-        select(AgentSoftwareInventory).where(AgentSoftwareInventory.agent_id == uuid.UUID(agent_id))
+        select(AgentSoftwareInventory).where(AgentSoftwareInventory.agent_id == agent.id)
     )
     components = result.scalars().all()
 

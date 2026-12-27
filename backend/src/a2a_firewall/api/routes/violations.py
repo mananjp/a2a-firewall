@@ -50,15 +50,13 @@ class ResolveBody(BaseModel):
 
 @router.patch("/{violation_id}/resolve")
 async def resolve_violation(
-    violation_id: str,
+    violation_id: uuid.UUID,
     body: ResolveBody,
     ws: Workspace = Depends(get_current_workspace),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     result = await db.execute(
-        select(Violation).where(
-            Violation.id == uuid.UUID(violation_id), Violation.workspace_id == ws.id
-        )
+        select(Violation).where(Violation.id == violation_id, Violation.workspace_id == ws.id)
     )
     v = result.scalar_one_or_none()
     if not v:

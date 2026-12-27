@@ -6,6 +6,7 @@ deprovisioning, and attribute synchronization from identity providers (Okta, Mic
 
 from __future__ import annotations
 
+import re
 import secrets
 import uuid
 from datetime import datetime
@@ -29,6 +30,30 @@ router = APIRouter()
 SCIM_USER_SCHEMA = "urn:ietf:params:scim:schemas:core:2.0:User"
 SCIM_LIST_SCHEMA = "urn:ietf:params:scim:api:messages:2.0:ListResponse"
 SCIM_ERROR_SCHEMA = "urn:ietf:params:scim:api:messages:2.0:Error"
+MAX_RESULTS = 200
+
+
+def _error(status: int, detail: str, scim_type: str | None = None) -> HTTPException:
+    body = {"schemas": [SCIM_ERROR_SCHEMA], "detail": detail, "status": str(status)}
+    return HTTPException(status, detail=body | ({"scimType": scim_type} if scim_type else {}))
+
+
+async def _read_body(request: Request) -> dict[str, Any]:
+    try:
+        body = await request.json()
+    except ValueError:
+        body = None
+    if not isinstance(body, dict):
+        raise _error(400, "The body has to be a JSON object", "invalidSyntax")
+    return body
+
+
+def _first_value(items: Any) -> str | None:
+    """The value of the first entry of a list such as emails or roles."""
+    first = items[0] if isinstance(items, list) and items else None
+    value = first.get("value") if isinstance(first, dict) else None
+    return value if isinstance(value, str) else None
+
 
 IDENTITY_PROVIDER = Actor("Identity provider", "scim", role="none", permissions=frozenset())
 
@@ -119,7 +144,7 @@ async def get_service_provider_config() -> dict[str, Any]:
         "documentationUri": "https://a2afirewall.dev/docs/scim",
         "patch": {"supported": True},
         "bulk": {"supported": False, "maxOperations": 0, "maxPayloadSize": 0},
-        "filter": {"supported": True, "maxResults": 200},
+        "filter": {"supported": True, "maxResults": MAX_RESULTS},
         "changePassword": {"supported": False},
         "sort": {"supported": False},
         "etag": {"supported": False},
@@ -146,14 +171,6 @@ async def get_resource_types() -> list[dict[str, Any]]:
             "endpoint": "/scim/v2/Users",
             "description": "User Account in A2A Firewall",
             "schema": SCIM_USER_SCHEMA,
-        },
-        {
-            "schemas": ["urn:ietf:params:scim:schemas:core:2.0:ResourceType"],
-            "id": "Group",
-            "name": "Group",
-            "endpoint": "/scim/v2/Groups",
-            "description": "Group / Team in A2A Firewall",
-            "schema": "urn:ietf:params:scim:schemas:core:2.0:Group",
         },
     ]
 
@@ -192,18 +209,23 @@ async def list_scim_users(
 ) -> dict[str, Any]:
     """Query SCIM users with filter support."""
     stmt = select(WorkspaceMember).where(WorkspaceMember.workspace_id == ws.id)
-    if filter and "userName eq" in filter:
-        target_email = filter.split("userName eq")[-1].strip().strip('"').strip("'")
-        stmt = stmt.where(func.lower(WorkspaceMember.email) == target_email.lower())
+    if filter:
+        # Anything else must not look like "all users", or the caller changes the wrong one
+        email = re.fullmatch(r'\s*userName\s+eq\s+"([^"]*)"\s*', filter, re.IGNORECASE)
+        if not email:
+            raise _error(400, 'Only the filter userName eq "..." is supported', "invalidFilter")
+        stmt = stmt.where(func.lower(WorkspaceMember.email) == email[1].lower())
 
-    stmt = stmt.offset(max(0, startIndex - 1)).limit(count)
-    res = await db.execute(stmt)
+    total = await db.scalar(select(func.count()).select_from(stmt.subquery()))
+    startIndex = max(1, startIndex)
+    page = stmt.order_by(WorkspaceMember.created_at, WorkspaceMember.id).offset(startIndex - 1)
+    res = await db.execute(page.limit(min(max(0, count), MAX_RESULTS)))
     members = res.scalars().all()
 
     resources = [_to_scim_user(m) for m in members]
     return {
         "schemas": [SCIM_LIST_SCHEMA],
-        "totalResults": len(resources),
+        "totalResults": total,
         "startIndex": startIndex,
         "itemsPerPage": len(resources),
         "Resources": resources,
@@ -217,30 +239,16 @@ async def create_scim_user(
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     """Provision a user from identity provider (Okta/Entra ID)."""
-    body = await request.json()
-    email = body.get("userName")
-    if not email and body.get("emails"):
-        email = body["emails"][0].get("value")
+    body = await _read_body(request)
+    email = body.get("userName") or _first_value(body.get("emails"))
+    if not isinstance(email, str) or not email.strip():
+        raise _error(400, "userName or email required", "invalidValue")
 
-    if not email:
-        raise HTTPException(
-            400,
-            detail={
-                "schemas": [SCIM_ERROR_SCHEMA],
-                "detail": "userName or email required",
-                "status": "400",
-            },
-        )
-
-    name = (
-        body.get("displayName") or (body.get("name") or {}).get("formatted") or email.split("@")[0]
-    )
+    formatted = body["name"].get("formatted") if isinstance(body.get("name"), dict) else None
+    name = str(body.get("displayName") or formatted or email.split("@")[0])
     active = _is_true(body.get("active", True))
-    ext_id = body.get("externalId")
-
-    role = "developer"
-    if body.get("roles"):
-        role = body["roles"][0].get("value", "developer")
+    ext_id = str(body["externalId"]) if body.get("externalId") else None
+    role = _first_value(body.get("roles")) or "developer"
 
     # Check if already exists
     email = email.strip().lower()
@@ -335,21 +343,19 @@ async def patch_scim_user(
             detail={"schemas": [SCIM_ERROR_SCHEMA], "detail": "User not found", "status": "404"},
         )
 
-    body = await request.json()
-    ops = body.get("Operations", [])
+    ops = (await _read_body(request)).get("Operations", [])
+    if not isinstance(ops, list) or not all(isinstance(op, dict) for op in ops):
+        raise _error(400, "Operations has to be a list of objects", "invalidSyntax")
     for op in ops:
-        val = op.get("value")
-        if isinstance(val, dict):
-            if "active" in val:
-                m.is_active = _is_true(val["active"])
-            if "displayName" in val:
-                m.name = val["displayName"]
-            if "roles" in val and len(val["roles"]) > 0:
-                m.role = val["roles"][0].get("value", m.role)
-        elif op.get("path") == "active":
-            m.is_active = _is_true(val)
-        elif op.get("path") == "roles" and isinstance(val, list) and val:
-            m.role = val[0].get("value", m.role)
+        # {"path": "active", "value": false} means the same as {"value": {"active": false}}
+        value = {op["path"]: op.get("value")} if op.get("path") else op.get("value")
+        if not isinstance(value, dict):
+            continue
+        if "active" in value:
+            m.is_active = _is_true(value["active"])
+        if isinstance(value.get("displayName"), str):
+            m.name = value["displayName"]
+        m.role = _first_value(value.get("roles")) or m.role
 
     m.updated_at = datetime.utcnow()
     add_audit_entry(

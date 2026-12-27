@@ -198,7 +198,7 @@ class SOCAlertUpdate(BaseModel):
 
 @router.patch("/alerts/{alert_id}")
 async def update_soc_alert(
-    alert_id: str,
+    alert_id: uuid.UUID,
     body: SOCAlertUpdate,
     ws: Workspace = Depends(get_current_workspace),
     db: AsyncSession = Depends(get_db),
@@ -206,7 +206,7 @@ async def update_soc_alert(
     """Acknowledge / assign / resolve a SOC alert."""
     result = await db.execute(
         select(SOCAlert).where(
-            SOCAlert.id == uuid.UUID(alert_id),
+            SOCAlert.id == alert_id,
             SOCAlert.workspace_id == ws.id,
         )
     )

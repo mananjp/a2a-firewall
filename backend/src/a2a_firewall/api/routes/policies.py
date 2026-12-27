@@ -20,8 +20,8 @@ class PolicyCreate(BaseModel):
     priority: int
     name: str
     description: str | None = None
-    sender_id: str | None = None
-    receiver_id: str | None = None
+    sender_id: uuid.UUID | None = None
+    receiver_id: uuid.UUID | None = None
     task_type: str | None = None
     condition_expr: dict[str, Any] | None = None
     action: str
@@ -63,8 +63,8 @@ async def create_policy(
         priority=body.priority,
         name=body.name,
         description=body.description,
-        sender_id=uuid.UUID(body.sender_id) if body.sender_id else None,
-        receiver_id=uuid.UUID(body.receiver_id) if body.receiver_id else None,
+        sender_id=body.sender_id,
+        receiver_id=body.receiver_id,
         task_type=body.task_type,
         condition_expr=body.condition_expr,
         action=body.action,
@@ -94,14 +94,12 @@ async def create_policy(
 
 @router.delete("/{rule_id}")
 async def delete_policy(
-    rule_id: str,
+    rule_id: uuid.UUID,
     ws: Workspace = Depends(get_current_workspace),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     result = await db.execute(
-        select(PolicyRule).where(
-            PolicyRule.id == uuid.UUID(rule_id), PolicyRule.workspace_id == ws.id
-        )
+        select(PolicyRule).where(PolicyRule.id == rule_id, PolicyRule.workspace_id == ws.id)
     )
     rule = result.scalar_one_or_none()
     if not rule:
@@ -116,4 +114,4 @@ async def delete_policy(
         f"Deleted policy '{rule.name}' ({rule.action}, priority {rule.priority})",
     )
     await db.commit()
-    return {"deleted": rule_id}
+    return {"deleted": str(rule_id)}
