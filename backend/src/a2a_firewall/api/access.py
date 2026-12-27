@@ -45,7 +45,7 @@ _ROUTES: tuple[_R, ...] = (
     ("GET", r"/v1/(tasks|violations|stats|workflows|soc|cve)(/.*)?", "soc:read"),
     ("PATCH", r"/v1/violations/[^/]+/resolve", "soc:write"),
     ("PATCH", r"/v1/soc/alerts/.*", "soc:write"),
-    ("POST", r"/v1/workflows/[^/]+/quarantine", "soc:write"),
+    ("POST", r"/v1/workflows/[^/]+/(quarantine|release)", "soc:write"),
     ("GET", r"/v1/taxii/.*", "soc:read"),
     ("*", r"/v1/taxii/.*", "soc:write"),
     ("GET", r"/v1/telemetry/.*", "telemetry:read"),

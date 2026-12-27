@@ -5,24 +5,15 @@ They need TEST_DATABASE_URL + TEST_BACKEND_URL and auto-skip without them.
 
 from __future__ import annotations
 
-import os
 from collections.abc import Iterator
 from typing import Any
 
 import httpx
 import pytest
 
-from tests.integration.team import Headers, Team, bearer, session
+from tests.integration.team import BACKEND_URL, NEEDS_SERVER, Headers, Team, bearer, session
 
-BACKEND_URL = os.environ.get("TEST_BACKEND_URL", "")
-
-pytestmark = [
-    pytest.mark.integration,
-    pytest.mark.skipif(
-        not (BACKEND_URL and os.environ.get("TEST_DATABASE_URL")),
-        reason="TEST_BACKEND_URL / TEST_DATABASE_URL not set",
-    ),
-]
+pytestmark = NEEDS_SERVER
 
 NOWHERE = "00000000-0000-0000-0000-000000000000"
 

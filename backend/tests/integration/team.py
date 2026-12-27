@@ -2,12 +2,25 @@
 
 from __future__ import annotations
 
+import os
 import uuid
 from typing import Any
 
 import httpx
+import pytest
 
 Headers = dict[str, str]
+
+BACKEND_URL = os.environ.get("TEST_BACKEND_URL", "")
+
+# For every test file that uses this module: ``pytestmark = NEEDS_SERVER``
+NEEDS_SERVER = [
+    pytest.mark.integration,
+    pytest.mark.skipif(
+        not BACKEND_URL or not os.environ.get("TEST_DATABASE_URL"),
+        reason="TEST_BACKEND_URL / TEST_DATABASE_URL not set",
+    ),
+]
 
 
 def new_email(name: str) -> str:

@@ -23,15 +23,19 @@ from a2a_firewall.core.quota_manager import (
     record_inspection_usage,
 )
 from a2a_firewall.core.rate_limit import check_agent, check_agent_async, get_backend
+from a2a_firewall.core.workflow_engine import WORKFLOW_QUARANTINED, compute_workflow_state
+from a2a_firewall.core.workflow_quarantine import as_uuid, find_quarantine, load_workflow
 from a2a_firewall.db.models import (
     AgentIdentity,
     DelegationChain,
     EvidenceEnvelopeRow,
     ReviewItem,
+    SOCAlert,
     Task,
     TelemetryRow,
     TraceEvent,
     Violation,
+    WorkflowInstance,
 )
 from a2a_firewall.detection.layer0_preflight import preflight
 from a2a_firewall.detection.layer1_schema import validate_schema
@@ -46,7 +50,7 @@ from a2a_firewall.detection.layer5_decision import make_decision
 
 logger = logging.getLogger(__name__)
 
-# Proof failures that no policy rule or LLM verdict may override.
+# Blocks that no policy rule or LLM verdict may override.
 _HARD_BLOCK_VIOLATIONS = frozenset(
     {
         "invalid_signature",
@@ -54,12 +58,14 @@ _HARD_BLOCK_VIOLATIONS = frozenset(
         "invalid_timestamp",
         "invalid_delegation_token",
         "delegation_token_parse_error",
+        WORKFLOW_QUARANTINED,
     }
 )
 
 # "Not fully inspected" markers. They hold a message for review but are not
 # evidence of an attack, so they are kept out of the threat-intel feed.
 _COVERAGE_GAPS = frozenset({"semantic_layer_unavailable", "partial_inspection"})
+_NOT_THREATS = _COVERAGE_GAPS | {WORKFLOW_QUARANTINED}
 
 
 def _coverage_gap(
@@ -420,6 +426,30 @@ async def run_inspection(
         request_data["_parent_caveats"] = parent_caveats or []
         request_data["_delegation_depth"] = delegation_depth
         request_data["_delegation_signature_valid"] = signature_valid
+
+    # ---------- Quarantined workflow ----------
+    quarantined = await find_quarantine(
+        db,
+        workspace.id,
+        root_task_id=as_uuid(request_data.get("root_task_id") or request_data.get("task_id")),
+        task_ids=(
+            as_uuid(request_data.get("task_id")),
+            as_uuid(request_data.get("parent_task_id")),
+        ),
+    )
+    if quarantined:
+        violations.append(
+            {
+                "layer": "policy",
+                "violation_type": WORKFLOW_QUARANTINED,
+                "severity": "high",
+                "details": {
+                    "root_task_id": str(quarantined),
+                    "hint": "This workflow is quarantined. Its messages are refused until "
+                    "someone releases it on the Workflows page.",
+                },
+            }
+        )
 
     hard_block_reason = next(
         (v["violation_type"] for v in violations if v["violation_type"] in _HARD_BLOCK_VIOLATIONS),
@@ -1024,8 +1054,6 @@ async def run_inspection(
 
                     # Create a P1 SOC alert for the auto-suspension
                     try:
-                        from a2a_firewall.db.models import SOCAlert
-
                         suspension_alert = SOCAlert(
                             workspace_id=workspace.id,
                             task_id=uuid.UUID(request_data["task_id"]),
@@ -1334,7 +1362,7 @@ async def _save_and_return(
         evidence = None  # evidence failure must never break the decision path
 
     # ---------- STIX / TAXII Auto-Publish (if violations present) ----------
-    threats = [v for v in violations if v["violation_type"] not in _COVERAGE_GAPS]
+    threats = [v for v in violations if v["violation_type"] not in _NOT_THREATS]
     if threats and getattr(settings, "TAXII_ENABLED", True):
         try:
             from a2a_firewall.core.stix_converter import violations_to_stix_bundle
@@ -1381,89 +1409,75 @@ async def _update_workflow_state(
     workspace: Any,
     db: AsyncSession,
 ) -> None:
-    """Update the aggregate state of the workflow a task belongs to.
+    """Update the state of the workflow a task belongs to.
 
-    Recomputes the workflow graph (all tasks sharing the root id), detects
-    anomalies (circular delegation, fan-out explosion, privilege accumulation),
-    and quarantines the whole workflow if a critical anomaly is found.
+    Recomputes the workflow graph (all tasks sharing the root id) and its anomalies.
+    A new critical anomaly quarantines the workflow. One that was already there does
+    not, so a workflow that someone released stays released.
     """
-    root_task_id_str = request_data.get("root_task_id") or request_data.get("task_id")
-    if not root_task_id_str:
+    root_id = as_uuid(request_data.get("root_task_id") or request_data.get("task_id"))
+    if root_id is None:
         return
     try:
-        root_uuid = uuid.UUID(root_task_id_str)
-    except (TypeError, ValueError):
-        return
+        # In a savepoint: a failure here must not undo or break the decision
+        async with db.begin_nested():
+            nodes = await load_workflow(db, workspace.id, root_id)
+            if not nodes:
+                return
+            state = compute_workflow_state(nodes, root_task_id=str(root_id))
+            anomalies = [a.to_dict() for a in state.anomalies]
 
-    try:
-        from a2a_firewall.core.workflow_engine import (
-            compute_workflow_state,
-            node_from_task,
-            should_quarantine,
-        )
-        from a2a_firewall.db.models import Task as TaskModel
-        from a2a_firewall.db.models import WorkflowInstance
-
-        # Collect all task nodes in this workflow.
-        result = await db.execute(
-            select(TaskModel).where(
-                TaskModel.workspace_id == workspace.id,
-                TaskModel.root_task_id == root_uuid,
-            )
-        )
-        tasks = result.scalars().all()
-        if not tasks:
-            return
-        nodes = [node_from_task(t) for t in tasks]
-        state = compute_workflow_state(nodes)
-
-        # Upsert the workflow instance.
-        existing = await db.execute(
-            select(WorkflowInstance).where(
-                WorkflowInstance.workspace_id == workspace.id,
-                WorkflowInstance.root_task_id == root_uuid,
-            )
-        )
-        row = existing.scalar_one_or_none()
-        quarantine = should_quarantine(state)
-        anomalies = [a.to_dict() for a in state.anomalies]
-        if quarantine and not (row and row.quarantined):
-            add_audit_entry(
-                db,
-                workspace,
-                "workflow.quarantined",
-                "workflow",
-                root_uuid,
-                f"Quarantined a workflow of {state.node_count} tasks automatically",
-                {"anomalies": [a["anomaly_type"] for a in anomalies]},
-                actor=FIREWALL,
-            )
-        if row is None:
-            db.add(
-                WorkflowInstance(
-                    workspace_id=workspace.id,
-                    root_task_id=root_uuid,
-                    node_count=state.node_count,
-                    depth=state.depth,
-                    cumulative_risk=state.cumulative_risk,
-                    cumulative_exposure=state.cumulative_exposure,
-                    distinct_agents=state.distinct_agents,
-                    anomalies=anomalies,
-                    quarantined=quarantine,
+            existing = await db.execute(
+                select(WorkflowInstance).where(
+                    WorkflowInstance.workspace_id == workspace.id,
+                    WorkflowInstance.root_task_id == root_id,
                 )
             )
-        else:
+            row = existing.scalar_one_or_none()
+            if row is None:
+                row = WorkflowInstance(
+                    workspace_id=workspace.id, root_task_id=root_id, quarantined=False, anomalies=[]
+                )
+                db.add(row)
+            critical = [
+                a for a in anomalies if a["severity"] == "critical" and a not in row.anomalies
+            ]
             row.node_count = state.node_count
             row.depth = state.depth
             row.cumulative_risk = state.cumulative_risk
             row.cumulative_exposure = state.cumulative_exposure
             row.distinct_agents = state.distinct_agents
             row.anomalies = anomalies
-            if quarantine:
+            if critical and not row.quarantined:
                 row.quarantined = True
+                found = ", ".join(sorted({a["anomaly_type"].replace("_", " ") for a in critical}))
+                add_audit_entry(
+                    db,
+                    workspace,
+                    "workflow.quarantined",
+                    "workflow",
+                    root_id,
+                    f"Quarantined a workflow of {state.node_count} tasks automatically: {found}",
+                    {"anomalies": critical},
+                    actor=FIREWALL,
+                )
+                db.add(
+                    SOCAlert(
+                        workspace_id=workspace.id,
+                        task_id=as_uuid(request_data.get("task_id")),
+                        severity="P2",
+                        status="new",
+                        title="Workflow Quarantined Automatically",
+                        description=(
+                            f"Found: {found}. Every further message in this workflow is "
+                            "blocked until someone releases it on the Workflows page."
+                        ),
+                        details={"root_task_id": str(root_id), "anomalies": critical},
+                    )
+                )
         await db.commit()
     except Exception:
-        pass  # workflow update must never break the decision response
+        logger.exception("Could not update the state of workflow %s", root_id)
 
 
 async def _rate_limit_response(

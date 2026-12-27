@@ -13,6 +13,7 @@ from sqlalchemy.orm import aliased
 from a2a_firewall.api.deps import get_current_workspace
 from a2a_firewall.core.actor import get_actor
 from a2a_firewall.core.audit_logger import add_audit_entry
+from a2a_firewall.core.workflow_quarantine import find_quarantine
 from a2a_firewall.db.database import get_db
 from a2a_firewall.db.models import Agent, PolicyRule, ReviewItem, Task, Violation, Workspace
 
@@ -102,6 +103,14 @@ async def decide_review(
         raise HTTPException(404, "Review item not found")
     if item.status != "pending":
         raise HTTPException(409, f"Already {item.status}")
+    if body.action == "approve":
+        task = await db.get(Task, item.task_id)
+        if task and await find_quarantine(
+            db, ws.id, root_task_id=task.root_task_id, task_ids=(task.id,)
+        ):
+            raise HTTPException(
+                409, "This message belongs to a quarantined workflow. Release the workflow first."
+            )
     item.status = "approved" if body.action == "approve" else "rejected"
     item.reviewer_notes = body.notes
     item.decided_at = datetime.now(UTC)

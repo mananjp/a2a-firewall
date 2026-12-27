@@ -1167,6 +1167,11 @@ export const workflowsApi = {
       `/v1/workflows/${rootTaskId}/quarantine`,
       { method: "POST" }
     ),
+  release: (rootTaskId: string) =>
+    request<{ root_task_id: string; quarantined: boolean; message: string }>(
+      `/v1/workflows/${rootTaskId}/release`,
+      { method: "POST" }
+    ),
 };
 
 export const dlpApi = {

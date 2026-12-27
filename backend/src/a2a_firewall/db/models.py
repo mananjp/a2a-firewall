@@ -2,7 +2,19 @@ import uuid
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import Boolean, Column, DateTime, Float, ForeignKey, Integer, String, Text
+from sqlalchemy import (
+    Boolean,
+    Column,
+    DateTime,
+    Float,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    text,
+)
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped
 
@@ -332,13 +344,22 @@ class WorkflowInstance(Base):
     """Aggregate state of a whole workflow (all tasks sharing a root task id)."""
 
     __tablename__ = "workflow_instances"
+    __table_args__ = (
+        UniqueConstraint(
+            "workspace_id", "root_task_id", name="uq_workflow_instances_workspace_root"
+        ),
+        Index(
+            "ix_workflow_instances_quarantined",
+            "workspace_id",
+            postgresql_where=text("quarantined"),
+        ),
+    )
     id: Mapped[uuid.UUID] = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)  # type: ignore[assignment]
     workspace_id: Mapped[uuid.UUID] = Column(  # type: ignore[assignment]
         UUID(as_uuid=True), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False
     )
-    root_task_id: Mapped[uuid.UUID] = Column(  # type: ignore[assignment]
-        UUID(as_uuid=True), ForeignKey("tasks.id", ondelete="CASCADE"), unique=True, nullable=False
-    )
+    # Chosen by the client, so not necessarily the id of a stored task
+    root_task_id: Mapped[uuid.UUID] = Column(UUID(as_uuid=True), nullable=False)  # type: ignore[assignment]
     node_count: Mapped[int] = Column(Integer, default=0, nullable=False)  # type: ignore[assignment]
     depth: Mapped[int] = Column(Integer, default=0, nullable=False)  # type: ignore[assignment]
     cumulative_risk: Mapped[float] = Column(Float, default=0.0, nullable=False)  # type: ignore[assignment]

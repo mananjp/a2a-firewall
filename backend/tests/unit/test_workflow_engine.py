@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 from a2a_firewall.core.workflow_engine import (
     DEFAULT_FANOUT_LIMIT,
     WorkflowNode,
@@ -252,3 +254,47 @@ class TestSerializationContract:
             assert serialized == original.to_dict()
             assert "anomaly_type" in serialized
         assert d["quarantined"] is False
+
+
+class TestDelegationLoop:
+    @staticmethod
+    def _chain(*hops: tuple[str, str, str]) -> list[WorkflowNode]:
+        return [
+            WorkflowNode(
+                task_id=f"t{i}",
+                agent_id=sender,
+                parent_task_id=f"t{i - 1}" if i else None,
+                task_type=kind,
+                sender_agent_id=sender,
+                receiver_agent_id=receiver,
+            )
+            for i, (sender, receiver, kind) in enumerate(hops)
+        ]
+
+    def test_back_and_forth_is_flagged_but_not_quarantined(self):
+        state = compute_workflow_state(self._chain(*[("a", "b", "do"), ("b", "a", "do")] * 3))
+        assert [a.anomaly_type for a in state.anomalies] == ["delegation_loop"]
+        assert not should_quarantine(state)
+
+    def test_question_and_answer_is_not_a_loop(self):
+        assert not compute_workflow_state(
+            self._chain(("a", "b", "ask"), ("b", "a", "answer"), ("a", "b", "ask"))
+        ).anomalies
+
+    def test_many_similar_tasks_side_by_side_are_not_a_loop(self):
+        nodes = self._chain(*[("a", "b", "do")] * 6)
+        for node in nodes[1:]:
+            node.parent_task_id = "t0"
+        assert not compute_workflow_state(nodes).anomalies
+
+
+def test_messages_refused_by_the_quarantine_add_no_risk():
+    def task(reason: str) -> SimpleNamespace:
+        return SimpleNamespace(
+            id="t", sender_id="a", parent_task_id=None, depth=0, risk_score=1.0,
+            decision="block", decision_reason=reason, resource_type=None, action=None,
+            task_type="x",
+        )  # fmt: skip
+
+    assert node_from_task(task("workflow_quarantined")).risk_score == 0.0
+    assert node_from_task(task("invalid_signature")).risk_score == 1.0
