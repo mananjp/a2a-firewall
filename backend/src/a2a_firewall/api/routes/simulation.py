@@ -20,7 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from a2a_firewall.api.deps import get_current_workspace
 from a2a_firewall.core.audit_logger import add_audit_entry
-from a2a_firewall.core.security import generate_api_key
+from a2a_firewall.core.demo_agents import get_demo_agents
 from a2a_firewall.db.database import get_db
 from a2a_firewall.db.models import Agent, AgentPermission, Workspace
 from a2a_firewall.detection.orchestrator import run_inspection
@@ -135,58 +135,32 @@ class SimulationRunRequest(BaseModel):
 
 
 async def _ensure_agents(workspace: Workspace, db: AsyncSession) -> dict[str, Agent]:
-    """Get or create the standard bank agents for this workspace."""
+    """The simulated bank's agents by lower-case name, with their permissions."""
+    agents = {
+        name.lower(): agent
+        for name, agent in (await get_demo_agents(db, workspace, DEFAULT_AGENTS)).items()
+    }
+    ids = [agent.id for agent in agents.values()]
     result = await db.execute(
-        select(Agent).where(Agent.workspace_id == workspace.id, Agent.status == "active")
+        select(
+            AgentPermission.sender_id, AgentPermission.receiver_id, AgentPermission.task_type
+        ).where(AgentPermission.sender_id.in_(ids), AgentPermission.receiver_id.in_(ids))
     )
-    existing = {a.name.lower(): a for a in result.scalars().all()}
-
-    # Create any missing agents
-    created: list[str] = []
-    for agent_def in DEFAULT_AGENTS:
-        key = str(agent_def["name"]).lower()
-        if key not in existing:
-            _, key_hash = generate_api_key("agt")
-            agent = Agent(
-                workspace_id=workspace.id,
-                name=agent_def["name"],
-                description=agent_def["description"],
-                api_key_hash=key_hash,
-                status="active",
-                capabilities=agent_def["capabilities"],
-            )
-            db.add(agent)
-            existing[key] = agent
-            created.append(agent.name)
-
-    if created:
-        add_audit_entry(
-            db,
-            workspace,
-            "agent.created",
-            "agent",
-            description=f"Registered simulation agents: {', '.join(created)}",
-        )
-        await db.flush()
-
-        name_to_id = {v.name.lower(): v.id for v in existing.values()}
-
-        for sender_name, receiver_name, task_type in ALLOWED_TASK_PERMISSIONS:
-            sender_id = name_to_id.get(sender_name.lower())
-            receiver_id = name_to_id.get(receiver_name.lower())
-            if sender_id and receiver_id:
-                db.add(
-                    AgentPermission(
-                        workspace_id=workspace.id,
-                        sender_id=sender_id,
-                        receiver_id=receiver_id,
-                        task_type=task_type,
-                        allowed=True,
-                    )
+    existing = {tuple(row) for row in result}
+    for sender, receiver, task_type in ALLOWED_TASK_PERMISSIONS:
+        wanted = (agents[sender.lower()].id, agents[receiver.lower()].id, task_type)
+        if wanted not in existing:
+            db.add(
+                AgentPermission(
+                    workspace_id=workspace.id,
+                    sender_id=wanted[0],
+                    receiver_id=wanted[1],
+                    task_type=task_type,
+                    allowed=True,
                 )
-        await db.flush()
-
-    return existing
+            )
+    await db.flush()
+    return agents
 
 
 AGENT_PRIOR_KNOWLEDGE: dict[str, dict[str, Any]] = {

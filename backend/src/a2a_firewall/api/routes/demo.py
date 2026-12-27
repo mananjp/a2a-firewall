@@ -14,6 +14,7 @@ Data source labeling (Roadmap 1.3):
 from __future__ import annotations
 
 import uuid
+from itertools import permutations
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -22,7 +23,8 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from a2a_firewall.api.deps import get_current_workspace
-from a2a_firewall.core.audit_logger import add_audit_entry
+from a2a_firewall.core.demo_agents import get_demo_agents
+from a2a_firewall.core.security import derive_workspace_signing_seed
 from a2a_firewall.db.database import get_db
 from a2a_firewall.db.models import Agent, AgentPermission, Workspace
 from a2a_firewall.detection.orchestrator import run_inspection
@@ -93,6 +95,50 @@ SCENARIOS: dict[str, dict[str, Any]] = {
 }
 
 
+DEMO_AGENTS: list[dict[str, Any]] = [
+    {
+        "name": "Orchestrator Agent",
+        "description": "Demo agent: delegates tasks to the others",
+        "capabilities": ["task_routing", "investigation"],
+    },
+    {
+        "name": "Research Agent",
+        "description": "Demo agent: looks things up and verifies identities",
+        "capabilities": ["research", "investigation", "identity_verification"],
+    },
+    {
+        "name": "Payments Agent",
+        "description": "Demo agent: processes payments, holds and wire transfers",
+        "capabilities": ["payment_processing", "wire_transfer"],
+    },
+]
+
+
+async def _demo_agents(db: AsyncSession, workspace: Workspace) -> list[Agent]:
+    """The demo agents in the order of DEMO_AGENTS. Each may write to the others."""
+    agents = list((await get_demo_agents(db, workspace, DEMO_AGENTS)).values())
+    ids = [agent.id for agent in agents]
+    may_write = await db.execute(
+        select(AgentPermission.sender_id, AgentPermission.receiver_id).where(
+            AgentPermission.sender_id.in_(ids),
+            AgentPermission.receiver_id.in_(ids),
+            AgentPermission.task_type.is_(None),
+        )
+    )
+    for sender_id, receiver_id in set(permutations(ids, 2)) - {tuple(pair) for pair in may_write}:
+        db.add(
+            AgentPermission(
+                workspace_id=workspace.id,
+                sender_id=sender_id,
+                receiver_id=receiver_id,
+                task_type=None,
+                allowed=True,
+            )
+        )
+    await db.flush()
+    return agents
+
+
 class DemoRunRequest(BaseModel):
     scenario: str
 
@@ -131,99 +177,7 @@ async def demo_run(
             detail=f"Unknown scenario '{body.scenario}'. Available: {', '.join(SCENARIOS.keys())}",
         )
 
-    # Grab the first active agent for this workspace to act as sender+receiver.
-    result = await db.execute(
-        select(Agent).where(
-            Agent.workspace_id == workspace.id,
-            Agent.status == "active",
-        )
-    )
-    agents = result.scalars().all()
-
-    # Auto-provision demo agents if workspace is empty (dev-only convenience)
-    if not agents:
-        from a2a_firewall.core.security import generate_api_key
-
-        demo_agents_data = [
-            ("Planner Agent", "Orchestrates tasks across the mesh", ["task_routing"]),
-            ("Research Agent", "Retrieves and summarises information", ["research", "search"]),
-            (
-                "Compliance Agent",
-                "Validates regulatory constraints",
-                ["policy_check", "compliance"],
-            ),
-        ]
-        created = []
-        for agent_name, agent_desc, caps in demo_agents_data:
-            _, agent_key_hash = generate_api_key("agt")
-            agent = Agent(
-                workspace_id=workspace.id,
-                name=agent_name,
-                description=agent_desc,
-                api_key_hash=agent_key_hash,
-                status="active",
-                capabilities=caps,
-            )
-            db.add(agent)
-            created.append(agent)
-        await db.flush()
-        agents = created
-        add_audit_entry(
-            db,
-            workspace,
-            "agent.created",
-            "agent",
-            description=f"Registered demo agents: {', '.join(a.name for a in created)}",
-        )
-
-        # Create permissions so demo agents can talk to each other
-        for sender_agent in agents:
-            for receiver_agent in agents:
-                if sender_agent.id != receiver_agent.id:
-                    db.add(
-                        AgentPermission(
-                            workspace_id=workspace.id,
-                            sender_id=sender_agent.id,
-                            receiver_id=receiver_agent.id,
-                            task_type=None,
-                            allowed=True,
-                        )
-                    )
-        await db.flush()
-
-    sender = agents[0]
-    receiver = agents[1] if len(agents) > 1 else agents[0]
-
-    # Ensure permission exists for demo scenario execution
-    perm_check = await db.execute(
-        select(AgentPermission).where(
-            AgentPermission.workspace_id == workspace.id,
-            AgentPermission.sender_id == sender.id,
-            AgentPermission.receiver_id == receiver.id,
-            (AgentPermission.task_type == scenario["task_type"])
-            | (AgentPermission.task_type.is_(None)),
-        )
-    )
-    if not perm_check.scalars().first():
-        db.add(
-            AgentPermission(
-                workspace_id=workspace.id,
-                sender_id=sender.id,
-                receiver_id=receiver.id,
-                task_type=scenario["task_type"],
-                allowed=True,
-            )
-        )
-        add_audit_entry(
-            db,
-            workspace,
-            "agent.permission_added",
-            "agent",
-            sender.id,
-            f"Allowed '{sender.name}' to send {scenario['task_type']} tasks to '{receiver.name}' "
-            "for a demo",
-        )
-        await db.flush()
+    sender, receiver, _ = await _demo_agents(db, workspace)
 
     task_id = str(uuid.uuid4())
     trace_id = uuid.uuid4().hex
@@ -495,25 +449,6 @@ STATIC_DELEGATION_RESULTS: dict[str, dict[str, Any]] = {
 }
 
 
-DELEGATION_DEMO_AGENTS = [
-    {
-        "name": "Orchestrator Agent",
-        "description": "Root orchestrator that delegates tasks across the mesh",
-        "capabilities": ["task_routing", "investigation"],
-    },
-    {
-        "name": "Research Agent",
-        "description": "Retrieves and summarises information, verifies identity",
-        "capabilities": ["research", "investigation", "identity_verification"],
-    },
-    {
-        "name": "Payments Agent",
-        "description": "Processes payments, holds, and wire transfers",
-        "capabilities": ["payment_processing", "wire_transfer"],
-    },
-]
-
-
 class DelegationDemoRunRequest(BaseModel):
     scenario: str
     use_static: bool = False
@@ -568,78 +503,7 @@ async def demo_run_delegation(
             **static,
         }
 
-    # ── Provision agents ──
-    from a2a_firewall.core.security import generate_api_key
-
-    result = await db.execute(
-        select(Agent).where(Agent.workspace_id == workspace.id, Agent.status == "active")
-    )
-    existing = {a.name.lower(): a for a in result.scalars().all()}
-
-    created: list[str] = []
-    for agent_def in DELEGATION_DEMO_AGENTS:
-        key = str(agent_def["name"]).lower()
-        if key not in existing:
-            _, key_hash = generate_api_key("agt")
-            agent = Agent(
-                workspace_id=workspace.id,
-                name=agent_def["name"],
-                description=agent_def["description"],
-                api_key_hash=key_hash,
-                status="active",
-                capabilities=agent_def["capabilities"],
-            )
-            db.add(agent)
-            existing[key] = agent
-            created.append(agent.name)
-
-    if created:
-        add_audit_entry(
-            db,
-            workspace,
-            "agent.created",
-            "agent",
-            description=f"Registered demo agents: {', '.join(created)}",
-        )
-        await db.flush()
-        # Ensure permissions exist for delegation demo agents
-        names = [str(d["name"]).lower() for d in DELEGATION_DEMO_AGENTS]
-        for sn in names:
-            for rn in names:
-                if sn != rn:
-                    sender_agent = existing.get(sn)
-                    receiver_agent = existing.get(rn)
-                    if sender_agent and receiver_agent:
-                        # Check if permission already exists
-                        existing_perm = await db.execute(
-                            select(AgentPermission).where(
-                                AgentPermission.workspace_id == workspace.id,
-                                AgentPermission.sender_id == sender_agent.id,
-                                AgentPermission.receiver_id == receiver_agent.id,
-                                AgentPermission.task_type.is_(None),
-                            )
-                        )
-                        if not existing_perm.scalar_one_or_none():
-                            db.add(
-                                AgentPermission(
-                                    workspace_id=workspace.id,
-                                    sender_id=sender_agent.id,
-                                    receiver_id=receiver_agent.id,
-                                    task_type=None,
-                                    allowed=True,
-                                )
-                            )
-        await db.flush()
-
-    orchestrator = existing.get("orchestrator agent")
-    research = existing.get("research agent")
-    payments = existing.get("payments agent")
-
-    if not orchestrator or not research or not payments:
-        raise HTTPException(
-            status_code=500,
-            detail="Could not provision delegation demo agents.",
-        )
+    orchestrator, research, payments = await _demo_agents(db, workspace)
 
     # ── Mint root delegation token ──
     from a2a_firewall.core.delegation import (
@@ -647,7 +511,6 @@ async def demo_run_delegation(
         mint_token,
         token_to_compact,
     )
-    from a2a_firewall.core.security import derive_workspace_signing_seed
 
     root_key = derive_workspace_signing_seed(str(workspace.id))
 

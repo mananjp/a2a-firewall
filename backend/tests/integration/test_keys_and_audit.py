@@ -217,7 +217,7 @@ def test_changes_say_who_what_and_from_where(team: Team) -> None:
         "dlp.policy_updated",
         "compliance.pack_installed",
         "compliance.pack_removed",
-        "agent.permission_added",
+        "agent.created",
     ]
     assert {(e["actor_email"], e["actor_type"]) for e in log} == {(team.owner_email, "user")}
     assert all(entry["ip_address"] for entry in log)
