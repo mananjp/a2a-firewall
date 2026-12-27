@@ -8,7 +8,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-a2apassword}
       POSTGRES_DB: ${POSTGRES_DB:-a2afirewall}
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"   # only for tools on this computer
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -24,9 +24,10 @@ services:
     environment:
       COLLECTOR_OTLP_ENABLED: "true"
     ports:
-      - "16686:16686"   # Jaeger UI
-      - "4317:4317"     # OTLP gRPC
-      - "4318:4318"     # OTLP HTTP
+      # No sign-in, so only for this computer
+      - "127.0.0.1:16686:16686"   # Jaeger UI
+      - "127.0.0.1:4317:4317"     # OTLP gRPC
+      - "127.0.0.1:4318:4318"     # OTLP HTTP
     healthcheck:
       test: ["CMD-SHELL", "wget --spider -q http://localhost:16686/ 2>/dev/null || exit 1"]
       interval: 10s
@@ -41,14 +42,14 @@ services:
     restart: unless-stopped
     env_file: ./backend/.env
     ports:
-      - "8000:8000"
+      - "${BIND_ADDRESS:-0.0.0.0}:8000:8000"   # 127.0.0.1 behind a reverse proxy
     depends_on:
       db:
         condition: service_healthy
       jaeger:
         condition: service_started
     environment:
-      DATABASE_URL: "postgresql+asyncpg://a2a:a2apassword@db:5432/a2afirewall"
+      DATABASE_URL: "postgresql+asyncpg://${POSTGRES_USER:-a2a}:${POSTGRES_PASSWORD:-a2apassword}@db:5432/${POSTGRES_DB:-a2afirewall}"
       OTEL_EXPORTER_OTLP_ENDPOINT: "http://jaeger:4318"
 
   frontend:
@@ -56,12 +57,13 @@ services:
       context: ./frontend
       dockerfile: Dockerfile
       args:
-        NEXT_PUBLIC_API_URL: "http://localhost:8000"
+        # Empty: the browser uses the dashboard's own address, so it works from any computer
+        NEXT_PUBLIC_API_URL: ""
         API_BASE_URL: "http://backend:8000"   # where the dashboard's /v1 and /scim go
     container_name: a2a_frontend
     restart: unless-stopped
     ports:
-      - "3000:3000"
+      - "${BIND_ADDRESS:-0.0.0.0}:3000:3000"
     environment:
       NODE_ENV: production
     depends_on:

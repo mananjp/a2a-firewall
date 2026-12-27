@@ -35,23 +35,27 @@ logger = logging.getLogger(__name__)
 
 
 def extract_client_ip(request: Request) -> str:
-    """Safely extract the real client IP address from proxy headers."""
-    # 1. Cloudflare header
-    cf_ip = request.headers.get("cf-connecting-ip")
-    if cf_ip:
-        return cf_ip.strip()
+    """The address a request comes from, for IP rules and the audit log.
 
-    # 2. Standard X-Forwarded-For (leftmost is original client)
-    x_forwarded_for = request.headers.get("x-forwarded-for")
-    if x_forwarded_for:
-        return x_forwarded_for.split(",")[0].strip()
+    Callers can write all of these headers themselves. Only what the proxies in front of the
+    server add can be believed: each puts the address that called it at the end of
+    X-Forwarded-For.
+    """
+    if settings.TRUST_CLOUDFLARE_IP:
+        cf_ip = request.headers.get("cf-connecting-ip", "").strip()
+        if cf_ip:
+            return cf_ip
 
-    # 3. Nginx / reverse proxy X-Real-IP
-    x_real_ip = request.headers.get("x-real-ip")
-    if x_real_ip:
-        return x_real_ip.strip()
+    proxies = settings.TRUSTED_PROXY_COUNT
+    if proxies > 0:
+        lines = ",".join(request.headers.getlist("x-forwarded-for"))
+        addresses = [a.strip() for a in lines.split(",") if a.strip()]
+        if addresses:
+            return addresses[-min(proxies, len(addresses))]
+        x_real_ip = request.headers.get("x-real-ip", "").strip()
+        if x_real_ip:
+            return x_real_ip
 
-    # 4. Direct socket address
     if request.client and request.client.host:
         return request.client.host.strip()
 

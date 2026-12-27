@@ -71,7 +71,7 @@ const SECTIONS: NavSection[] = [
       { href: "/dashboard/workflows", label: "Multi-Agent Workflows", icon: GitMerge, badge: "v1.2", permission: "soc:read" },
       { href: "/dashboard/dlp", label: "DLP & Tokenization", icon: Lock, badge: "v1.2", permission: "policies:read" },
       { href: "/dashboard/threat-intel", label: "Threat Intelligence", icon: Radio, badge: "STIX 2.1", permission: "soc:read" },
-      { href: "/dashboard/integrations/n8n", label: "n8n Cloud & Nodes", icon: Workflow, badge: "VERIFIED" },
+      { href: "/dashboard/integrations/n8n", label: "n8n Cloud & Nodes", icon: Workflow },
     ],
   },
   {

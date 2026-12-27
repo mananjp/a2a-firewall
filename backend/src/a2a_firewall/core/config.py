@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import os
 from typing import Literal
 from urllib.parse import parse_qs, urlsplit, urlunsplit
 
-from pydantic import model_validator
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _DEMO_EMAILS = tuple(f"{n}@a2afirewall.dev" for n in ("admin", "auditor", "trial", "traffic"))
@@ -23,7 +24,11 @@ class Settings(BaseSettings):
     DATABASE_SSL_REQUIRED: bool = False
 
     # Database connection pool settings (resilience against idle drops, serverless suspend & bouncers)
+    # Check a connection that was idle before it is used again
     DATABASE_POOL_PRE_PING: bool = True
+    # Reuse prepared statements. None: yes, unless the host name says "pooler" (Neon, Supabase).
+    # Set false for a PgBouncer of your own in transaction mode.
+    DATABASE_PREPARED_STATEMENTS: bool | None = None
     DATABASE_POOL_RECYCLE_SECONDS: int = 120
     DATABASE_POOL_SIZE: int = 10
     DATABASE_MAX_OVERFLOW: int = 20
@@ -81,6 +86,13 @@ class Settings(BaseSettings):
     API_KEY_SALT: str = "test-salt"
     DEBUG: bool = False
     ALLOWED_ORIGINS: str = "http://localhost:3000"
+    # Reverse proxies between the callers and this server. Their X-Forwarded-For entries tell
+    # where a request comes from; 0 ignores the header, which callers can also write themselves.
+    TRUSTED_PROXY_COUNT: int = Field(default=1, ge=0)
+    # Believe CF-Connecting-IP. Only where every request comes through Cloudflare, as on Render.
+    TRUST_CLOUDFLARE_IP: bool = Field(
+        default_factory=lambda: os.environ.get("RENDER", "").lower() == "true"
+    )
     MAX_PAYLOAD_BYTES: int = 102400
     DEFAULT_FAIL_MODE: str = "closed"
     WORKSPACE_DEFAULT_DENY: bool = True

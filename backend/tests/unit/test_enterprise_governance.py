@@ -11,12 +11,14 @@
 """
 
 import uuid
-from datetime import datetime
+from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from fastapi import Request
 
 from a2a_firewall.api.routes.scim import _to_scim_user
+from a2a_firewall.core.config import Settings, settings
 from a2a_firewall.core.network_security import (
     check_ip_allowlist,
     check_network_access_rules,
@@ -138,8 +140,8 @@ def test_scim_user_schema_formatting():
         role="security_admin",
         is_active=True,
         scim_external_id="okta-user-12345",
-        created_at=datetime.utcnow(),
-        updated_at=datetime.utcnow(),
+        created_at=datetime.now(UTC),
+        updated_at=datetime.now(UTC),
     )
     scim_obj = _to_scim_user(m)
     assert scim_obj["schemas"] == ["urn:ietf:params:scim:schemas:core:2.0:User"]
@@ -170,13 +172,47 @@ def test_ip_network_matching():
     assert ip_in_network("172.16.5.99", "172.16.0.0/16") is True
 
 
-def test_extract_client_ip_headers():
-    req = MagicMock()
-    req.headers = {"cf-connecting-ip": "203.0.113.195"}
-    assert extract_client_ip(req) == "203.0.113.195"
+def _request(*headers: tuple[str, str], peer: str = "10.0.0.2") -> Request:
+    raw = [(name.encode(), value.encode()) for name, value in headers]
+    return Request({"type": "http", "headers": raw, "client": (peer, 50000)})
 
-    req.headers = {"x-forwarded-for": "198.51.100.4, 10.0.0.1"}
-    assert extract_client_ip(req) == "198.51.100.4"
+
+@pytest.mark.parametrize(
+    ("proxies", "headers", "expected"),
+    [
+        (1, [("x-forwarded-for", "198.51.100.4")], "198.51.100.4"),
+        # The caller wrote the first entry, the proxy added the second
+        (1, [("x-forwarded-for", "203.0.113.9, 198.51.100.4")], "198.51.100.4"),
+        # Some proxies add a line of their own instead
+        (
+            1,
+            [("x-forwarded-for", "203.0.113.9"), ("x-forwarded-for", "198.51.100.4")],
+            "198.51.100.4",
+        ),
+        (2, [("x-forwarded-for", "203.0.113.9, 198.51.100.4, 10.0.0.1")], "198.51.100.4"),
+        (2, [("x-forwarded-for", "198.51.100.4")], "198.51.100.4"),
+        (1, [("x-real-ip", "198.51.100.4")], "198.51.100.4"),
+        (1, [], "10.0.0.2"),
+        # Nothing in front of the server: the caller wrote every header
+        (0, [("x-forwarded-for", "203.0.113.9"), ("x-real-ip", "203.0.113.9")], "10.0.0.2"),
+        (1, [("cf-connecting-ip", "203.0.113.9")], "10.0.0.2"),
+    ],
+)
+def test_callers_cannot_choose_their_address(monkeypatch, proxies, headers, expected):
+    monkeypatch.setattr(settings, "TRUSTED_PROXY_COUNT", proxies)
+    monkeypatch.setattr(settings, "TRUST_CLOUDFLARE_IP", False)
+    assert extract_client_ip(_request(*headers)) == expected
+
+
+def test_cloudflare_names_the_address_on_render(monkeypatch):
+    monkeypatch.delenv("RENDER", raising=False)
+    assert Settings(_env_file=None).TRUST_CLOUDFLARE_IP is False
+    monkeypatch.setenv("RENDER", "true")
+    assert Settings(_env_file=None).TRUST_CLOUDFLARE_IP is True
+
+    monkeypatch.setattr(settings, "TRUST_CLOUDFLARE_IP", True)
+    headers = [("cf-connecting-ip", "198.51.100.4"), ("x-forwarded-for", "203.0.113.9, 10.0.0.1")]
+    assert extract_client_ip(_request(*headers)) == "198.51.100.4"
 
 
 @pytest.mark.asyncio

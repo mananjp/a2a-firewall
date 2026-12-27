@@ -3,7 +3,10 @@
  * Warm & Light palette · Outfit + Inter typography · Animated interactive BG
  */
 
-@import url("https://fonts.googleapis.com/css2?family=Outfit:wght@400;500;600;700;800&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap");
+/* The fonts come with the dashboard: it also has to work in a network without internet access */
+@import "@fontsource-variable/inter";
+@import "@fontsource-variable/jetbrains-mono";
+@import "@fontsource-variable/outfit";
 @import "tailwindcss";
 
 @theme inline {
@@ -64,9 +67,9 @@
   --color-warning-soft: var(--color-review-soft);
 
   /* Typography — Outfit for display, Inter for body, JetBrains for mono */
-  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  --font-display: "Outfit", "Inter", -apple-system, BlinkMacSystemFont, sans-serif;
-  --font-mono: "JetBrains Mono", "SF Mono", "Menlo", "Consolas", monospace;
+  --font-sans: "Inter Variable", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-display: "Outfit Variable", "Inter Variable", -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: "JetBrains Mono Variable", "SF Mono", "Menlo", "Consolas", monospace;
 
   /* Radii */
   --radius-sm: 8px;
