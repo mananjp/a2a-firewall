@@ -168,15 +168,17 @@ spec:
 For agents using Model Context Protocol (MCP) tools via Claude Desktop, Cursor, or LangChain:
 
 ```bash
-# Wrap an MCP server with security governance
-python -m a2a_firewall.mcp wrap -- npx @anthropic/mcp-server-filesystem /workspace
+# Wrap an MCP server that is started as a program (stdio)
+python -m a2a_firewall.mcp wrap --allowed-paths /workspace -- npx -y @modelcontextprotocol/server-filesystem /workspace
 ```
 
-This intercepts all `tools/call` JSON-RPC requests and blocks:
-- Path traversal (`../etc/shadow`)
+This checks every `tools/call` and `resources/read` request and blocks:
+- Paths to secrets, paths with `..`, and paths outside of the allowed folders
 - Destructive commands (`rm -rf /`, `curl | sh`)
 - SQL injection in tool arguments
-- Blacklisted tools
+- Tools you block with `--blocked-tools`, and changes with `--read-only`
+
+Answers with instructions for the model are replaced by an error. All options and the setup for Claude Desktop and Cursor: [MCP guide](integrations/mcp.md).
 
 ---
 
