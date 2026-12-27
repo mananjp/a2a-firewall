@@ -114,7 +114,7 @@ A commercial license is available for OEM, managed-SaaS, and enterprise support 
 - **Delegation tokens**: limit the receiver, task type, resource, risk, number of hops and time. Each hop can only narrow them.
 
 ### 3. 📜 Decision evidence (`/v1/evidence`)
-Every decision of the pipeline is stored with hashes of the input, the findings, the policy version and an Ed25519 signature. `GET /v1/evidence/{id}/verify` checks it; the public key is on the *Identity* page.
+Every decision of the pipeline is stored with hashes of the input, the findings, the policy version and an Ed25519 signature. `GET /v1/evidence/{id}/verify` checks it; the public key is on the *Identity & Keys* page.
 
 ### 4. 🧠 Memory & RAG firewall (`/v1/memory`)
 Checks text before it is stored and again when it is searched. Text with injected instructions is refused, personal data is redacted, and duplicates are recognised.
@@ -241,7 +241,7 @@ console.log(`Decision: ${response.decision} (Risk: ${response.riskScore})`);
 
 ## 🏢 Running it in a company
 
-- **Roles** (*Members*): `admin`, `security_admin`, `soc_analyst`, `auditor`, `developer`, `viewer`, and your own. The server checks them on every request. Invite links work once and expire after 7 days.
+- **Roles** (*Access & RBAC*): `admin`, `security_admin`, `soc_analyst`, `auditor`, `developer`, `viewer`, and your own. The server checks them on every request. Invite links work once and expire after 7 days.
 - **Human review**: held messages show who decided, when and why.
 - **Keys** (*API Keys*): the workspace key stays the same when you sign in. Create a separate key for each script and revoke it when you no longer need it.
 - **Audit log**: every change to agents, policies, members, keys and settings, with export as CSV or JSON. It is kept for at least 365 days.
