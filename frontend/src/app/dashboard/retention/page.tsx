@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useCallback } from "react";
+import { useState, useCallback, useRef } from "react";
 import { usePolling } from "@/hooks/use-polling";
 import { LoadError } from "@/components/ui/load-error";
 import { retention } from "@/lib/api";
@@ -33,6 +33,8 @@ export default function RetentionPage() {
   const [scrubPiiDays, setScrubPiiDays] = useState<number>(14);
   const [autoPurge, setAutoPurge] = useState<boolean>(false);
 
+  // The settings are loaded again every few seconds, which must not undo unsaved changes
+  const edited = useRef(false);
   const [saving, setSaving] = useState(false);
   const [purging, setPurging] = useState(false);
   const [purgeResult, setPurgeResult] = useState<any>(null);
@@ -50,6 +52,7 @@ export default function RetentionPage() {
   }>(
     useCallback(async (_signal) => {
       const res = await retention.getPolicy();
+      if (edited.current) return res;
       setTaskPayloadDays(res.policy.task_payload_days);
       setTelemetryDays(res.policy.telemetry_days);
       setViolationsDays(res.policy.violations_days);
@@ -83,6 +86,7 @@ export default function RetentionPage() {
         scrub_pii_after_days: scrubPiiDays,
         auto_purge_enabled: autoPurge,
       });
+      edited.current = false;
       refreshPolicy();
       alert("Data retention policy updated successfully!");
     } catch (err: any) {
@@ -113,7 +117,7 @@ export default function RetentionPage() {
     <div className="space-y-6">
       <Header
         title="Custom Data Retention &amp; Privacy Controls"
-        description="Configure automated data aging, PII sanitization schedules, and storage pruning while maintaining regulatory compliance floors."
+        description="How long messages, findings and logs are kept, and when the content of messages is blanked."
         action={
           <div className="flex items-center gap-3">
             <Button
@@ -187,7 +191,7 @@ export default function RetentionPage() {
             <div className="mt-3">
               <div className="text-2xl font-bold font-mono text-emerald-400">365 Days</div>
               <p className="mt-1 text-xs text-ink-muted">
-                Audit logs are cryptographically locked for 1-yr compliance floor.
+                Entries of the audit log are always kept for at least a year.
               </p>
             </div>
           </CardContent>
@@ -196,7 +200,7 @@ export default function RetentionPage() {
 
       {/* Main Retention Settings Grid */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-        <div className="lg:col-span-2 space-y-6">
+        <div className="lg:col-span-2 space-y-6" onChange={() => (edited.current = true)}>
           <Card className="material-base">
             <CardHeader className="border-b border-hairline pb-4">
               <CardTitle className="text-base font-semibold text-ink-primary flex items-center justify-between">
@@ -278,11 +282,14 @@ export default function RetentionPage() {
                   min="90"
                   max="730"
                   value={violationsDays}
-                  onChange={(e) => setViolationsDays(parseInt(e.target.value))}
+                  onChange={(e) => {
+                    setViolationsDays(parseInt(e.target.value));
+                    setSocAlertsDays(parseInt(e.target.value));
+                  }}
                   className="w-full accent-accent cursor-pointer"
                 />
                 <p className="text-[11px] text-ink-muted">
-                  Minimum compliance floor: 90 days (enforced by banking &amp; privacy regulations).
+                  Cannot be set below 90 days.
                 </p>
               </div>
 
@@ -304,7 +311,7 @@ export default function RetentionPage() {
                   className="w-full accent-emerald-400 cursor-pointer"
                 />
                 <p className="text-[11px] text-ink-muted">
-                  SOC2 / RBI Minimum Floor: 365 days (1 Year). Cannot be set below 365 days.
+                  Cannot be set below 365 days, which is what auditors usually ask for.
                 </p>
               </div>
 
