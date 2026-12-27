@@ -299,3 +299,69 @@ def test_admin_cannot_lock_themselves_out(http: httpx.Client, admin: dict[str, A
     # Fine once nothing else restricts the dashboard
     assert http.delete(f"{path}/{office.json()['id']}", headers=headers).status_code == 200
     assert http.delete(f"{path}/{own}", headers=headers).status_code == 200
+
+
+# --- Email login -------------------------------------------------------------
+
+
+def _new_email() -> str:
+    return f"owner-{uuid.uuid4().hex}@example.com"
+
+
+def _login(http: httpx.Client, email: str, password: str | None) -> httpx.Response:
+    return http.post("/v1/auth/login", json={"email": email, "password": password})
+
+
+def test_workspace_without_password_cannot_be_opened_by_email(http: httpx.Client) -> None:
+    email = _new_email()
+    r = http.post("/v1/workspaces/register", json={"name": "w", "admin_email": email})
+    r.raise_for_status()
+    key = _auth(r.json()["api_key"])
+
+    for guess in ("anything-at-all", "", None):
+        assert _login(http, email, guess).status_code == 401
+    assert http.get("/v1/workspaces/me", headers=key).status_code == 200
+
+
+def test_owner_can_set_a_first_password_but_not_replace_one(http: httpx.Client) -> None:
+    email = _new_email()
+    r = http.post("/v1/workspaces/register", json={"name": "w", "admin_email": email})
+    r.raise_for_status()
+    ws_id, old_key = r.json()["workspace_id"], _auth(r.json()["api_key"])
+    assert http.get("/v1/auth/me", headers=old_key).json()["account"]["has_password"] is False
+
+    body = {"new_password": "a-good-long-password"}
+    assert http.post("/v1/auth/set-password", headers=_auth("junk"), json=body).status_code == 401
+    r = http.post("/v1/auth/set-password", headers=old_key, json=body)
+    assert r.status_code == 200
+    new_key = _auth(r.json()["api_key"])
+    assert http.get("/v1/workspaces/me", headers=old_key).status_code == 401
+    assert http.get("/v1/auth/me", headers=new_key).json()["account"]["has_password"] is True
+    assert http.post("/v1/auth/set-password", headers=new_key, json=body).status_code == 409
+
+    assert _login(http, email, "wrong-password").status_code == 401
+    r = _login(http, email, body["new_password"])
+    assert r.status_code == 200
+    assert r.json()["workspace_id"] == ws_id
+
+
+def test_email_capitals_do_not_open_someone_elses_account(http: httpx.Client) -> None:
+    email = "Mixed-" + _new_email()
+    password = uuid.uuid4().hex
+    r = http.post("/v1/auth/register", json={"email": email, "password": password})
+    r.raise_for_status()
+    ws_id = r.json()["workspace_id"]
+
+    for variant in (email, email.lower(), email.upper()):
+        attempt = {"email": variant, "password": "strangers-password"}
+        assert http.post("/v1/auth/register", json=attempt).status_code == 409
+        assert (
+            http.post(
+                "/v1/workspaces/register", json={"name": "w", "admin_email": variant}
+            ).status_code
+            == 409
+        )
+        assert _login(http, variant, attempt["password"]).status_code == 401
+        r = _login(http, variant, password)
+        assert r.status_code == 200
+        assert r.json()["workspace_id"] == ws_id

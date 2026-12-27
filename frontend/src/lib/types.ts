@@ -185,12 +185,6 @@ export interface SubscribeResponse {
   is_simulated?: boolean;
 }
 
-export interface WorkspaceRegisterResponse {
-  workspace_id: string;
-  api_key: string;
-  name: string;
-}
-
 export interface AgentIdentity {
   agent_id: string;
   workspace_id: string;

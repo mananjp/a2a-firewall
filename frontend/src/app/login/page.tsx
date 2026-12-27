@@ -4,7 +4,7 @@ import { useState, Suspense, type FormEvent } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import Link from "next/link";
 import Image from "next/image";
-import { auth, workspaces, setApiKey } from "@/lib/api";
+import { auth, setApiKey } from "@/lib/api";
 import { useToast } from "@/components/ui/toast";
 import { ShieldAlert, ArrowRight, KeyRound, UserPlus, TestTube2, ArrowLeft, Lock } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -59,11 +59,10 @@ function LoginFormContent() {
     e.preventDefault();
     setLoading(true);
     try {
-      const res = await workspaces.register({ name, admin_email: email });
-      setApiKey(res.api_key);
+      const res = await auth.register({ workspace_name: name, email, password });
       toast({
         title: "Workspace Provisioned (Free Tier)",
-        description: res.name,
+        description: res.admin_email,
         variant: "success",
       });
       router.push(nextUrl);
@@ -200,15 +199,17 @@ function LoginFormContent() {
                   required
                 />
                 <Input
-                  label="Password (optional)"
+                  label="Password"
                   type="password"
+                  autoComplete="current-password"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
-                  placeholder="Enter password or leave blank for instant login"
+                  placeholder="Enter your password"
+                  required
                 />
                 <Button
                   type="submit"
-                  disabled={loading || !email}
+                  disabled={loading || !email || !password}
                   className="w-full font-mono text-[13px]"
                 >
                   {loading ? "Authenticating..." : "Sign In to Workspace"}
@@ -236,9 +237,19 @@ function LoginFormContent() {
                   placeholder="admin@enterprise.com"
                   required
                 />
+                <Input
+                  label="Password"
+                  type="password"
+                  autoComplete="new-password"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  minLength={8}
+                  hint="At least 8 characters"
+                  required
+                />
                 <Button
                   type="submit"
-                  disabled={loading || !name || !email}
+                  disabled={loading || !name || !email || password.length < 8}
                   className="w-full font-mono text-[13px]"
                 >
                   {loading ? "Provisioning..." : "Provision Free Tier Workspace"}

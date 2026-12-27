@@ -4,13 +4,13 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from a2a_firewall.api.deps import get_current_workspace
 from a2a_firewall.core.security import generate_api_key
 from a2a_firewall.db.database import get_db
-from a2a_firewall.db.models import Workspace
+from a2a_firewall.db.models import Account, Workspace
 
 router = APIRouter()
 
@@ -24,11 +24,17 @@ class WorkspaceCreate(BaseModel):
 async def register_workspace(
     body: WorkspaceCreate, db: AsyncSession = Depends(get_db)
 ) -> dict[str, Any]:
-    existing = await db.execute(select(Workspace).where(Workspace.admin_email == body.admin_email))
-    if existing.scalar_one_or_none():
-        raise HTTPException(status_code=409, detail="Email already registered")
+    """Create a workspace whose only credential is its key (for scripts and SDKs).
+
+    It has no password, so email login stays closed until the owner sets one.
+    """
+    email = body.admin_email.strip().lower()
+    for column in (Workspace.admin_email, Account.email):
+        taken = await db.execute(select(column).where(func.lower(column) == email).limit(1))
+        if taken.scalar_one_or_none():
+            raise HTTPException(status_code=409, detail="Email already registered")
     raw_key, key_hash = generate_api_key("ws")
-    ws = Workspace(name=body.name, admin_email=body.admin_email, api_key_hash=key_hash)
+    ws = Workspace(name=body.name, admin_email=email, api_key_hash=key_hash)
     db.add(ws)
     await db.commit()
     await db.refresh(ws)
