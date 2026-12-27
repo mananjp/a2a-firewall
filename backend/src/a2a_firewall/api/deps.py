@@ -22,7 +22,8 @@ from a2a_firewall.db.models import Account, AccountWorkspace, Agent, APIKeyRecor
 # permissions, review decisions, keys, spend, RBAC, token minting, ...) is
 # control plane: a compromised agent must not be able to rewrite its own rules.
 _AGENT_ROUTES: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("POST", re.compile(r"/v1/dlp/(inspect|classify|tokenize|detokenize)")),
+    # Not detokenize: agents may hide personal data, but not get it back
+    ("POST", re.compile(r"/v1/dlp/(inspect|classify|tokenize)")),
     ("POST", re.compile(r"/v1/delegation/(attenuate|verify|check-capability)")),
     ("GET", re.compile(r"/v1/evidence/[^/]+(/verify)?")),
     ("GET", re.compile(r"/v1/taxii/.+")),

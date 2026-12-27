@@ -10,6 +10,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    LargeBinary,
     String,
     Text,
     UniqueConstraint,
@@ -909,6 +910,22 @@ class DlpPolicy(Base):
     )
     updated_at: Mapped[datetime | None] = Column(  # type: ignore[assignment]
         DateTime(timezone=True), default=datetime.utcnow, onupdate=datetime.utcnow
+    )
+
+
+class DlpToken(Base):
+    """An encrypted value that a token stands for."""
+
+    __tablename__ = "dlp_tokens"
+    workspace_id: Mapped[uuid.UUID] = Column(  # type: ignore[assignment]
+        UUID(as_uuid=True), ForeignKey("workspaces.id", ondelete="CASCADE"), primary_key=True
+    )
+    token: Mapped[str] = Column(String, primary_key=True)  # type: ignore[assignment]
+    key_id: Mapped[str] = Column(String, nullable=False)  # type: ignore[assignment]
+    nonce: Mapped[bytes] = Column(LargeBinary, nullable=False)  # type: ignore[assignment]
+    ciphertext: Mapped[bytes] = Column(LargeBinary, nullable=False)  # type: ignore[assignment]
+    expires_at: Mapped[datetime] = Column(  # type: ignore[assignment]
+        DateTime(timezone=True), nullable=False, index=True
     )
 
 

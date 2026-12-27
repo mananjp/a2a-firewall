@@ -125,6 +125,9 @@ class Settings(BaseSettings):
 
     # BYOK (Bring Your Own Key) & Session Authentication
     BYOK_ENCRYPTION_KEY: str = ""  # 32-byte Fernet key; auto-derived from SECRET_KEY if empty
+    # Encrypts tokenized values (DLP); falls back to SECRET_KEY if empty. Values stored under
+    # another secret cannot be restored.
+    DLP_VAULT_SECRET: str = ""
     JWT_SECRET_KEY: str = ""  # HMAC secret; falls back to SECRET_KEY if empty
     JWT_ALGORITHM: str = "HS256"
     JWT_ACCESS_TOKEN_EXPIRE_MINUTES: int = 10080  # 7 days

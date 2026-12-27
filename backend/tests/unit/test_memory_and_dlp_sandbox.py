@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import re
+import uuid
 
 from a2a_firewall.core.dlp_engine import DLPEngine
-from a2a_firewall.core.vault import create_dev_vault
+from a2a_firewall.core.vault import TokenVault
 from a2a_firewall.detection.memory_scanner import MemoryScanner
 from a2a_firewall.detection.pii_patterns import scan_all_pii
 
@@ -96,14 +97,7 @@ class TestMemoryRAGSandbox:
 
 class TestDLPTokenizationAndDetokenization:
     def test_secure_tokenization_replaces_spans(self):
-        vault = create_dev_vault()
-        ws_id = "test-ws-abc"
-        engine = DLPEngine(
-            rules=[],
-            workspace_id=ws_id,
-            secure_vault=vault,
-            tokenize_mode=True,
-        )
+        engine = DLPEngine([], TokenVault(uuid.uuid4()), tokenize_mode=True)
         text = (
             "Customer account payment: 4532-0123-4567-8910 and Indian PAN "
             "ABCDE1234F for invoice settlement."
@@ -117,30 +111,12 @@ class TestDLPTokenizationAndDetokenization:
         assert "tok_financial_" in decision.transformed_text
         assert "tok_identity_" in decision.transformed_text
 
-        # Verify reversible detokenization
-        token_pattern = re.compile(r"tok_[a-zA-Z0-9_]+_[A-Za-z0-9_-]{16,}")
-        detok = decision.transformed_text
-        for match in reversed(list(token_pattern.finditer(decision.transformed_text))):
-            tok = match.group(0)
-            orig = vault.detokenize(
-                workspace_id=ws_id,
-                token=tok,
-                actor=f"ws:{ws_id}",
-                purpose="test_review",
-            )
-            detok = detok[: match.start()] + orig + detok[match.end() :]
-
-        assert detok == text
+        tokens = re.findall(r"tok_\w+", decision.transformed_text)
+        assert engine.vault.tokenize("4532-0123-4567-8910", "financial") == tokens[0]
+        assert engine.vault.tokenize("ABCDE1234F", "identity") == tokens[1]
 
     def test_findings_have_all_frontend_required_fields(self):
-        vault = create_dev_vault()
-        ws_id = "test-ws-abc"
-        engine = DLPEngine(
-            rules=[],
-            workspace_id=ws_id,
-            secure_vault=vault,
-            tokenize_mode=True,
-        )
+        engine = DLPEngine([], TokenVault(uuid.uuid4()), tokenize_mode=True)
         text = "Deploy webhook using admin@corp.org and SSN 123-45-6789."
         decision = engine.inspect(text, destination="external")
         assert len(decision.findings) >= 2

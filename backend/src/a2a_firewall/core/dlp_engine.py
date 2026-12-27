@@ -10,15 +10,17 @@ used for) and a given ``data_class``, the engine decides an action:
 - ``allow``      — data may flow in its original form.
 - ``redact``     — strip PII spans, keep the rest.
 - ``tokenize``   — replace PII spans with reversible tokens.
-- ``hash``       — replace PII spans with an unreversible digest.
+- ``hash``       — replace PII spans with a digest that cannot be reversed.
 - ``block``      — refuse the data entirely.
 
 A ``DlpPolicy`` rule binds a ``(data_class, destination)`` pair to an action and
-an optional ``allowed_purpose``. Purpose limitation is enforced separately: a
-flow is only permitted if its declared purpose is in the rule's whitelist.
+optional ``allowed_purposes``. Of the rules for a pair that allow the declared
+purpose, the strictest decides. If there are rules but none allows the purpose, the
+data is blocked.
 
 The engine is deliberately **pure** (no DB, no I/O); the persistence/routing
-layer wraps it with the ``DlpPolicy`` table and REST endpoints.
+layer wraps it with the ``DlpPolicy`` table and REST endpoints, and stores the
+tokens that ``vault`` made.
 """
 
 from __future__ import annotations
@@ -27,12 +29,8 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from a2a_firewall.core.dlp_lineage import DerivedDataTracker, stable_digest
-from a2a_firewall.core.dlp_tokenizer import (
-    PIIOccurrence,
-    TokenVault,
-    redact_spans,
-    tokenize_spans,
-)
+from a2a_firewall.core.dlp_tokenizer import PIIOccurrence, redact_spans, replace_spans
+from a2a_firewall.core.vault import TokenVault
 from a2a_firewall.detection.pii_patterns import PIIMatch, scan_all_pii
 
 # Default actions per data class when no explicit policy rule exists.
@@ -43,10 +41,8 @@ _DEFAULT_ACTIONS: dict[str, str] = {
     "contact": "allow",
     "sensitive": "redact",
 }
-
-# A destination allowed by default for a given purpose, used as a base rule
-# that explicit tenant rules override.
-_DEFAULT_ALLOWED_DESTINATIONS = {"internal", "log", "debug"}
+# There are rules for the data and destination, but none allows the purpose
+_WRONG_PURPOSE = "purpose_limitation"
 
 
 @dataclass
@@ -87,39 +83,32 @@ class DLPEngine:
 
     def __init__(
         self,
-        rules: list[DlpRule] | None = None,
-        token_vault: TokenVault | None = None,
+        rules: list[DlpRule],
+        vault: TokenVault,
         tracker: DerivedDataTracker | None = None,
-        workspace_id: str | None = None,
-        secure_vault: Any = None,
         tokenize_mode: bool = False,
     ) -> None:
-        self.rules = rules or []
-        self.vault = token_vault or TokenVault()
+        self.rules = rules
+        self.vault = vault
         self.tracker = tracker or DerivedDataTracker()
-        self.workspace_id = workspace_id
-        self.secure_vault = secure_vault
         self.tokenize_mode = tokenize_mode
 
     # -- policy helpers -----------------------------------------------------
-    def _action_for(self, data_class: str, destination: str) -> str | None:
-        for rule in self.rules:
-            if rule.enabled and rule.data_class == data_class and rule.destination == destination:
-                return rule.action
-        return _DEFAULT_ACTIONS.get(data_class)
-
-    def _purpose_allowed(self, destination: str, purpose: str | None) -> bool:
-        """Enforce purpose limitation for a destination."""
-        if destination in _DEFAULT_ALLOWED_DESTINATIONS:
-            return True
-        matching = [
-            r for r in self.rules if r.enabled and r.destination == destination and r.data_class
+    def _action_for(self, data_class: str, destination: str, purpose: str | None) -> str:
+        """What to do with this kind of data for this destination and purpose."""
+        rules = [
+            rule
+            for rule in self.rules
+            if rule.enabled and rule.data_class == data_class and rule.destination == destination
         ]
-        if not matching:
-            return True
-        return any(
-            (r.allowed_purposes is None) or (purpose in r.allowed_purposes) for r in matching
-        )
+        allowed = [
+            rule.action
+            for rule in rules
+            if not rule.allowed_purposes or purpose in rule.allowed_purposes
+        ]
+        if allowed:
+            return _resolve_action(allowed)
+        return _WRONG_PURPOSE if rules else _DEFAULT_ACTIONS.get(data_class, "redact")
 
     # -- main entrypoint ----------------------------------------------------
     def inspect(
@@ -131,16 +120,28 @@ class DLPEngine:
         know_pii: bool = True,
     ) -> DlpDecision:
         """Classify and transform ``text`` destined for ``destination``."""
-        if not self._purpose_allowed(destination, purpose):
+        matches = scan_all_pii(text) if know_pii else []
+        # Collapse overlapping matcher hits to the widest span; only the
+        # representative (widest) match's data class drives the action so a
+        # card that a phone/aadhaar detector also overlaps never inherits their
+        # (weaker) default action.
+        representatives = self._representative_matches(text, matches)
+
+        # Decide the most restrictive action across all representative classes.
+        actions_seen = [
+            self._action_for(data_class, destination, purpose)
+            for data_class in {m.data_class for m in representatives}
+        ]
+        if _WRONG_PURPOSE in actions_seen:
             return DlpDecision(
                 action="block",
                 blocked=True,
                 findings=[
                     {
-                        "violation_type": "purpose_limitation",
+                        "violation_type": _WRONG_PURPOSE,
                         "severity": "high",
                         "description": f"Purpose '{purpose}' not allowed for destination '{destination}'.",
-                        "pattern_type": "purpose_limitation",
+                        "pattern_type": _WRONG_PURPOSE,
                         "matched_text": "",
                         "confidence": 1.0,
                         "framework_tags": ["GDPR", "DPDP"],
@@ -149,24 +150,15 @@ class DLPEngine:
                 ],
             )
 
-        matches = scan_all_pii(text) if know_pii else []
-        # Derived-data check first: if this content derives from known-sensitive
+        # Derived-data check: if this content derives from known-sensitive
         # data, treat it as sensitive even if its raw token no longer matches.
         source_digest = self.tracker.classify(text) if self.tracker else None
         derived = source_digest is not None
 
-        # Collapse overlapping matcher hits to the widest span; only the
-        # representative (widest) match's data class drives the action so a
-        # card that a phone/aadhaar detector also overlaps never inherits their
-        # (weaker) default action.
-        representatives = self._representative_matches(text, matches)
         occurrences = [
             PIIOccurrence(value=text[m.start : m.end], start=m.start, end=m.end)
             for m in representatives
         ]
-
-        # Decide the most restrictive action across all representative classes.
-        actions_seen = self._evaluate_actions(representatives, destination)
         final_action = _resolve_action(actions_seen)
 
         # If tokenize_mode was explicitly requested and the content isn't blocked, force tokenize
@@ -187,34 +179,12 @@ class DLPEngine:
             if final_action == "redact":
                 transformed = redact_spans(text, occurrences)
             elif final_action == "hash":
-                transformed = "".join(_replace_with_hashes(text, occurrences))
+                transformed = replace_spans(text, occurrences, lambda o: self.vault.hash(o.value))
             else:
-                if self.secure_vault and self.workspace_id:
-                    ordered = sorted(occurrences, key=lambda o: o.start)
-                    out: list[str] = []
-                    cursor = 0
-                    start_to_match = {m.start: m for m in representatives}
-                    for occ in ordered:
-                        if occ.end <= cursor or occ.start < cursor:
-                            if occ.end > cursor:
-                                continue
-                            continue
-                        out.append(text[cursor : occ.start])
-                        m = start_to_match.get(occ.start)
-                        data_class = m.data_class if m else "sensitive"
-                        tok = self.secure_vault.tokenize(
-                            workspace_id=self.workspace_id,
-                            entity_type=data_class,
-                            value=occ.value,
-                            classification=data_class,
-                            actor=f"ws:{self.workspace_id}",
-                        )
-                        out.append(tok)
-                        cursor = occ.end
-                    out.append(text[cursor:])
-                    transformed = "".join(out)
-                else:
-                    transformed = tokenize_spans(text, occurrences, self.vault)
+                kinds = {m.start: m.data_class for m in representatives}
+                transformed = replace_spans(
+                    text, occurrences, lambda o: self.vault.tokenize(o.value, kinds[o.start])
+                )
 
         # Register the matched raw values as known-sensitive sources so that
         # reformatted derivatives are still classified later.
@@ -250,10 +220,6 @@ class DLPEngine:
                 continue
             kept.append(m)
         return kept
-
-    def _evaluate_actions(self, matches: list[PIIMatch], destination: str) -> list[str]:
-        data_classes: set[str] = {m.data_class for m in matches}
-        return [a for a in (self._action_for(c, destination) for c in data_classes) if a]
 
     def _findings_for(
         self, matches: list[PIIMatch], destination: str, derived: bool, text: str = ""
@@ -313,21 +279,3 @@ def _is_block_when_derived(actions: list[str]) -> bool:
     """Whether a derived (freshly-unmatched) payload should still block."""
     # Derived data that resolves to a block destination must never flow.
     return "block" in actions
-
-
-def _replace_with_hashes(text: str, occurrences: list[PIIOccurrence]) -> list[str]:
-    """Render ``text`` with PII spans replaced by hashes (ordered)."""
-    ordered = sorted(occurrences, key=lambda o: o.start)
-    out: list[str] = []
-    cursor = 0
-    for occ in ordered:
-        if occ.start < cursor:
-            if occ.end > cursor:
-                # overlap — extend the already-masked region is fine to skip
-                continue
-            continue
-        out.append(text[cursor : occ.start])
-        out.append(stable_digest(text[occ.start : occ.end]))
-        cursor = occ.end
-    out.append(text[cursor:])
-    return out

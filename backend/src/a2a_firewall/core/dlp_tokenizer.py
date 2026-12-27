@@ -1,27 +1,11 @@
-"""DLP tokenization and redaction primitives.
-
-Provides span-accurate redaction and reversible pseudonymization of sensitive
-data.
-
-- ``redact_spans`` replaces matched spans in a source string with a
-  placeholder, using the character offsets carried by ``PIIMatch`` (no regex
-  re-derivation needed — the offsets come straight from the detector).
-- ``Tokenizer`` persists an in-memory (per-process) reversible mapping between
-  a sensitive value and a format-preserving ``tok_<n>`` token. The mapping can
-  be exported/reloaded so a token can be resolved back to the value by an
-  authorized party, while the persisted text itself carries no PII.
-
-Design notes:
-- Redaction is lossy and irreversible; tokenization is reversible but the
-  token NEVER contains the value (no FPE — the vault mapping is external).
-- The vault is intentionally an in-memory registry in this module; a
-  production deployment would back it with an encrypted column store.
-"""
+"""Replaces the parts of a text in which a detector found personal data."""
 
 from __future__ import annotations
 
-from collections.abc import Iterable
-from dataclasses import dataclass, field
+import json
+import re
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
 
 
 @dataclass
@@ -34,111 +18,61 @@ class PIIOccurrence:
     placeholder: str | None = None
 
 
-@dataclass
-class TokenVault:
-    """Reversible mapping between sensitive values and opaque tokens."""
-
-    _value_to_token: dict[str, str] = field(default_factory=dict)
-    _token_to_value: dict[str, str] = field(default_factory=dict)
-    _counter: int = 0
-
-    def tokenize(self, value: str) -> str:
-        """Return a stable token for ``value``, minting one if unseen."""
-        if value in self._value_to_token:
-            return self._value_to_token[value]
-        self._counter += 1
-        token = f"tok_{self._counter}"
-        self._value_to_token[value] = token
-        self._token_to_value[token] = value
-        return token
-
-    def detokenize(self, token: str) -> str | None:
-        """Resolve a token back to its original value (or ``None``)."""
-        return self._token_to_value.get(token)
-
-    def export(self) -> dict[str, str]:
-        """Export the token → value mapping for persistence/restore."""
-        return dict(self._token_to_value)
-
-    @classmethod
-    def from_export(cls, mapping: dict[str, str]) -> TokenVault:
-        """Rehydrate a vault from an exported mapping."""
-        vault = cls()
-        vault._token_to_value = dict(mapping)
-        vault._value_to_token = {v: k for k, v in mapping.items()}
-        vault._counter = len(mapping)
-        return vault
-
-
 def collapse_spans(occurrences: Iterable[PIIOccurrence]) -> list[PIIOccurrence]:
-    """Resolve overlapping spans by keeping the widest one per region.
+    """Merge overlapping spans, such as a phone number found within a card number.
 
-    A narrower detector match that overlaps a wider one (e.g. a partial phone
-    match inside a full card number) is dropped so the wider, more-specific
-    match is redacted/tokenized cleanly.
+    The merged span has the placeholder of the widest one.
     """
-    ordered = sorted(occurrences, key=lambda o: (o.start, -(o.end - o.start)))
-    kept: list[PIIOccurrence] = []
-    for occ in ordered:
-        if any(k.start < occ.end and occ.start < k.end for k in kept):
-            continue
-        kept.append(occ)
-    return kept
+    merged: list[PIIOccurrence] = []
+    for occ in sorted(occurrences, key=lambda o: (o.start, -o.end)):
+        last = merged[-1] if merged else None
+        if last is None or occ.start >= last.end:
+            merged.append(occ)
+        elif occ.end > last.end:
+            widest = max(last, occ, key=lambda o: o.end - o.start)
+            value = last.value + occ.value[last.end - occ.start :]
+            merged[-1] = PIIOccurrence(value, last.start, occ.end, widest.placeholder)
+    return merged
 
 
-def redact_spans(
-    text: str,
-    spans: Iterable[PIIOccurrence],
-    placeholder: str = "[REDACTED]",
+def redact_spans(text: str, spans: Iterable[PIIOccurrence], placeholder: str = "[REDACTED]") -> str:
+    """Replace every given span with ``placeholder`` (or per-occurrence one)."""
+    return replace_spans(text, spans, lambda occ: occ.placeholder or placeholder)
+
+
+def replace_spans(
+    text: str, occurrences: Iterable[PIIOccurrence], replacement: Callable[[PIIOccurrence], str]
 ) -> str:
-    """Replace every given span with ``placeholder`` (or per-occurrence one).
+    """Replace every span by what ``replacement`` returns for it.
 
-    Overlapping spans are deduplicated by masking the union of covered
-    character indexes, so a badly-overlapping detector never double-masks.
+    In a JSON text, a number becomes a string, so that the text stays JSON.
     """
-    occs = list(spans)
-    if not occs:
-        return text
-    masked: dict[int, str] = {}
-    for occ in occs:
-        label = occ.placeholder or placeholder
-        for i in range(max(0, occ.start), max(0, min(occ.end, len(text)))):
-            masked[i] = label
-    if not masked:
-        return text
-    out: list[str] = []
-    i = 0
-    while i < len(text):
-        if i in masked:
-            label = masked[i]
-            out.append(label)
-            while i in masked and masked[i] == label:
-                i += 1
-        else:
-            out.append(text[i])
-            i += 1
-    return "".join(out)
-
-
-def tokenize_spans(text: str, occurrences: Iterable[PIIOccurrence], vault: TokenVault) -> str:
-    """Replace spans with reversible tokens from ``vault`` (source-order aware).
-
-    Spans are applied from left to right; overlapping spans are resolved by
-    keeping the widest covering token (rare in practice).
-    """
-    ordered = sorted(occurrences, key=lambda o: o.start)
-    if not ordered:
-        return text
+    spans = collapse_spans(occurrences)
+    numbers = _numbers_in_json(text) if spans else []
     out: list[str] = []
     cursor = 0
-    for occ in ordered:
-        if occ.end <= cursor or occ.start < cursor:
-            if occ.end > cursor:
-                # Partial overlap — keep the longer one already emitted; skip.
-                continue
-            continue
-        out.append(text[cursor : occ.start])
-        out.append(vault.tokenize(occ.value))
-        cursor = occ.end
-    out.append(text[cursor:])
-    return "".join(out)
+    for occ in spans:
+        start, end, new = occ.start, occ.end, replacement(occ)
+        while numbers and numbers[-1][1] <= start:
+            numbers.pop()
+        if numbers and numbers[-1][0] < end:
+            start, end = numbers[-1]
+            new = f'"{new}"'
+        out += text[cursor:start], new
+        cursor = end
+    return "".join(out) + text[cursor:]
+
+
+_JSON_STRING_OR_NUMBER = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*"|-?\d[\d.eE+-]*')
+
+
+def _numbers_in_json(text: str) -> list[tuple[int, int]]:
+    """Where the numbers of a JSON text are, the last one first. Empty for other texts."""
+    if text.lstrip()[:1] not in ("{", "["):
+        return []
+    try:
+        json.loads(text)
+    except (ValueError, RecursionError):
+        return []
+    found = _JSON_STRING_OR_NUMBER.finditer(text)
+    return [match.span() for match in found if match[0][0] != '"'][::-1]

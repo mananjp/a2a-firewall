@@ -20,6 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from a2a_firewall.core.actor import FIREWALL, Actor
 from a2a_firewall.core.audit_logger import add_audit_entry
+from a2a_firewall.core.vault import delete_expired_tokens
 from a2a_firewall.db.database import AsyncSessionLocal
 from a2a_firewall.db.models import (
     AuditLog,
@@ -313,9 +314,11 @@ async def purge_due_workspaces() -> int:
         ),
     )
     async with AsyncSessionLocal() as db:
+        await delete_expired_tokens(db)  # in every workspace
         workspace_ids = (
             await db.scalars(select(DataRetentionPolicy.workspace_id).where(due))
         ).all()
+        await db.commit()
     done = 0
     for workspace_id in workspace_ids:
         try:
