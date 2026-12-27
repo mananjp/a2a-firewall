@@ -16,7 +16,8 @@ export function SetPasswordBanner() {
   useEffect(() => {
     auth
       .me()
-      .then((r) => setNeeded(r.account.provider === "email" && !r.account.has_password))
+      // An older server does not say, so only an explicit "no" counts
+      .then((r) => setNeeded(r.account.provider === "email" && r.account.has_password === false))
       .catch(() => {}); // each page reports its own loading errors
   }, []);
 
