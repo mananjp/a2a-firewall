@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from a2a_firewall.core.anti_pentest import check_anti_pentest
 from a2a_firewall.core.config import settings
 from a2a_firewall.db.models import Task
+from a2a_firewall.detection.attack_patterns import searchable_text
 
 # Nonce store for replay protection: (sender_id, nonce) -> expiry_timestamp
 #
@@ -88,10 +89,8 @@ async def preflight(
         }
 
     # Anti-pentest canary & quarantine check
-    import json
-
     sender_id_str = str(getattr(sender, "id", "unknown"))
-    payload_str = json.dumps(request_data.get("payload", {})).lower()
+    payload_str = searchable_text(request_data.get("payload", {})).lower()
     pentest_check = check_anti_pentest(request_data, sender_id_str, payload_str)
     if pentest_check.get("block") and any(
         v.get("violation_type") in ("canary_trap_triggered", "agent_in_quarantine")

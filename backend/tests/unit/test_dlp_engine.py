@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import uuid
+
+import pytest
+
 from a2a_firewall.core.dlp_engine import DLPEngine, DlpRule
 from a2a_firewall.core.dlp_lineage import (
     DerivedDataTracker,
@@ -10,11 +14,11 @@ from a2a_firewall.core.dlp_lineage import (
 )
 from a2a_firewall.core.dlp_tokenizer import (
     PIIOccurrence,
-    TokenVault,
     collapse_spans,
     redact_spans,
-    tokenize_spans,
+    replace_spans,
 )
+from a2a_firewall.core.vault import TokenVault
 
 CARD = "4111 1111 1111 1111"
 EMAIL = "user@somedomain.example"
@@ -29,6 +33,10 @@ EHR_RULE = DlpRule(
     action="redact",
     allowed_purposes=["clinical"],
 )
+
+
+def _engine(rules: list[DlpRule]) -> DLPEngine:
+    return DLPEngine(rules, TokenVault(uuid.uuid4()))
 
 
 class TestDlpTokenizer:
@@ -50,27 +58,14 @@ class TestDlpTokenizer:
         assert len(kept) == 1
         assert kept[0].value == CARD
 
-    def test_token_and_detoken_roundtrip(self):
-        vault = TokenVault()
-        tok = vault.tokenize(EMAIL)
-        assert tok.startswith("tok_")
-        assert EMAIL not in tok
-        assert vault.detokenize(tok) == EMAIL
-        assert vault.tokenize(EMAIL) == tok
-
-    def test_tokenize_spans_replaces_and_resolves(self):
-        vault = TokenVault()
-        text = f"mail {EMAIL}"
-        occ = PIIOccurrence(value=EMAIL, start=5, end=len(text))
-        out = tokenize_spans(text, [occ], vault)
-        assert EMAIL not in out
-        assert vault.detokenize(out.split("mail ")[1]) == EMAIL
-
-    def test_export_rehydrate(self):
-        vault = TokenVault()
-        tok = vault.tokenize(EMAIL)
-        restored = TokenVault.from_export(vault.export())
-        assert restored.detokenize(tok) == EMAIL
+    def test_replace_spans_skips_overlaps(self):
+        text = f"mail {EMAIL} now"
+        mail = PIIOccurrence(value=EMAIL, start=5, end=5 + len(EMAIL))
+        part = PIIOccurrence(value=EMAIL[2:6], start=7, end=11)
+        assert replace_spans(text, [part, mail], lambda o: f"<{len(o.value)}>") == (
+            f"mail <{len(EMAIL)}> now"
+        )
+        assert replace_spans(text, [], lambda o: "x") == text
 
 
 class TestDlpLineage:
@@ -93,25 +88,25 @@ class TestDlpLineage:
 
 class TestDLPEngine:
     def test_allow_for_internal_contact(self):
-        engine = DLPEngine(rules=[ALLOW_CONTACT])
+        engine = _engine([ALLOW_CONTACT])
         d = engine.inspect("contact alice@example.test", destination="internal")
         assert not d.blocked
 
     def test_redact_financial_to_external(self):
-        engine = DLPEngine(rules=[CARD_RULE])
+        engine = _engine([CARD_RULE])
         d = engine.inspect(f"pay with {CARD}", destination="external")
         assert d.action == "redact"
         assert not d.blocked
         assert CARD not in d.transformed_text
 
     def test_block_health_to_internal(self):
-        engine = DLPEngine(rules=[BLOCK_HEALTH])
+        engine = _engine([BLOCK_HEALTH])
         d = engine.inspect("patient record MRN: 123456789", destination="internal")
         assert d.blocked
         assert d.action == "block"
 
     def test_purpose_limitation_blocks_disallowed(self):
-        engine = DLPEngine(rules=[EHR_RULE])
+        engine = _engine([EHR_RULE])
         d = engine.inspect(
             "patient record MRN: 123456789",
             destination="research",
@@ -121,7 +116,7 @@ class TestDLPEngine:
         assert any(f["violation_type"] == "purpose_limitation" for f in d.findings)
 
     def test_purpose_limitation_allows_allowed(self):
-        engine = DLPEngine(rules=[EHR_RULE])
+        engine = _engine([EHR_RULE])
         d = engine.inspect(
             "patient record MRN: 123456789",
             destination="research",
@@ -129,24 +124,40 @@ class TestDLPEngine:
         )
         assert d.action == "redact"
 
+    @pytest.mark.parametrize("destination", ["research", "internal", "log"])
+    def test_purpose_limitation_only_concerns_its_data(self, destination):
+        clinical = DlpRule("health", destination, "redact", allowed_purposes=["clinical"])
+        engine = _engine([clinical, DlpRule("contact", destination, "allow")])
+        record = "patient record MRN: 123456789"
+        assert engine.inspect(record, destination=destination).blocked
+        assert engine.inspect(record, destination=destination, purpose="marketing").blocked
+        assert not engine.inspect(record, destination=destination, purpose="clinical").blocked
+        for harmless in ("the weather is nice", f"write to {EMAIL}"):
+            assert not engine.inspect(harmless, destination=destination).blocked
+
+    def test_strictest_rule_for_the_purpose_wins(self):
+        redact = DlpRule("health", "research", "redact", allowed_purposes=["clinical"])
+        block = DlpRule("health", "research", "block")
+        for rules in ([redact, block], [block, redact]):
+            d = _engine(rules).inspect(
+                "patient record MRN: 123456789", destination="research", purpose="clinical"
+            )
+            assert d.action == "block"
+
     def test_tokenize_mode_mints_reversible_tokens(self):
-        engine = DLPEngine(
-            rules=[DlpRule(data_class="identity", destination="log", action="tokenize")]
-        )
+        engine = _engine([DlpRule(data_class="identity", destination="log", action="tokenize")])
         d = engine.inspect("ssn 123-45-6789", destination="log")
         assert d.action == "tokenize"
         assert "123-45-6789" not in (d.transformed_text or "")
 
     def test_hash_mode_irreversible(self):
-        engine = DLPEngine(
-            rules=[DlpRule(data_class="financial", destination="analytics", action="hash")]
-        )
+        engine = _engine([DlpRule(data_class="financial", destination="analytics", action="hash")])
         d = engine.inspect(f"card {CARD}", destination="analytics")
         assert d.action == "hash"
         assert CARD not in (d.transformed_text or "")
 
     def test_persisted_lineage_tracks_derived(self):
-        engine = DLPEngine(rules=[CARD_RULE])
+        engine = _engine([CARD_RULE])
         engine.inspect(f"mail {EMAIL}", destination="external")
         d2 = engine.inspect(
             "forwarded mail user@somedomain.example for review", destination="external"
@@ -154,19 +165,19 @@ class TestDLPEngine:
         assert d2.derived
 
     def test_engine_tracker_is_populated_with_sources(self):
-        engine = DLPEngine(rules=[CARD_RULE])
+        engine = _engine([CARD_RULE])
         engine.inspect(f"mail {EMAIL}", destination="external")
         export = engine.tracker.export()
         assert len(export) > 0
 
     def test_no_pii_allows(self):
-        engine = DLPEngine(rules=[CARD_RULE])
+        engine = _engine([CARD_RULE])
         d = engine.inspect("no secrets here", destination="external")
         assert d.action == "allow"
         assert not d.blocked
 
     def test_most_restrictive_wins_across_classes(self):
-        engine = DLPEngine(rules=[BLOCK_HEALTH, CARD_RULE])
+        engine = _engine([BLOCK_HEALTH, CARD_RULE])
         d = engine.inspect(
             "card 4111 1111 1111 1111 and MRN 999888777",
             destination="internal",
@@ -176,9 +187,7 @@ class TestDLPEngine:
 
 class TestCollapseInEngine:
     def test_overlapping_phone_and_card_no_double_mask(self):
-        engine = DLPEngine(
-            rules=[DlpRule(data_class="financial", destination="x", action="redact")]
-        )
+        engine = _engine([DlpRule(data_class="financial", destination="x", action="redact")])
         d = engine.inspect(f"card {CARD}", destination="x")
         assert d.action == "redact"
         assert CARD not in (d.transformed_text or "")

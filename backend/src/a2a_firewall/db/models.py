@@ -1,8 +1,22 @@
 import uuid
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import Boolean, Column, DateTime, Float, ForeignKey, Integer, String, Text
+from sqlalchemy import (
+    BigInteger,
+    Boolean,
+    Column,
+    DateTime,
+    Float,
+    ForeignKey,
+    Index,
+    Integer,
+    LargeBinary,
+    String,
+    Text,
+    UniqueConstraint,
+    text,
+)
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped
 
@@ -15,6 +29,10 @@ class Workspace(Base):
     name: Mapped[str] = Column(String, nullable=False)  # type: ignore[assignment]
     admin_email: Mapped[str] = Column(String, nullable=False, unique=True)  # type: ignore[assignment]
     api_key_hash: Mapped[str] = Column(String, nullable=False)  # type: ignore[assignment]
+    # Null: the key is from a version that handed out a new one at every sign-in
+    api_key_created_at: Mapped[datetime | None] = Column(  # type: ignore[assignment]
+        DateTime(timezone=True), nullable=True, default=lambda: datetime.now(UTC)
+    )
     password_hash: Mapped[str | None] = Column(  # type: ignore[assignment]
         String, nullable=True
     )  # Argon2id hash, nullable for legacy rows
@@ -191,6 +209,7 @@ class Violation(Base):
 
 class ReviewItem(Base):
     __tablename__ = "review_items"
+    __table_args__ = (Index("ix_review_items_workspace_status", "workspace_id", "status"),)
     id: Mapped[uuid.UUID] = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)  # type: ignore[assignment]
     workspace_id: Mapped[uuid.UUID] = Column(  # type: ignore[assignment]
         UUID(as_uuid=True), ForeignKey("workspaces.id"), nullable=False
@@ -203,6 +222,7 @@ class ReviewItem(Base):
     reviewer_notes: Mapped[str | None] = Column(Text, nullable=True)  # type: ignore[assignment]
     review_callback_url: Mapped[str | None] = Column(Text, nullable=True)  # type: ignore[assignment]
     decided_at: Mapped[datetime | None] = Column(DateTime(timezone=True), nullable=True)  # type: ignore[assignment]
+    decided_by: Mapped[str | None] = Column(String, nullable=True)  # type: ignore[assignment]  # email or credential
     expires_at: Mapped[datetime] = Column(DateTime(timezone=True), nullable=False)  # type: ignore[assignment]
     on_expire: Mapped[str | None] = Column(String, default="block")  # type: ignore[assignment]
     created_at: Mapped[datetime | None] = Column(DateTime(timezone=True), default=datetime.utcnow)  # type: ignore[assignment]
@@ -210,6 +230,14 @@ class ReviewItem(Base):
 
 class TraceEvent(Base):
     __tablename__ = "trace_events"
+    __table_args__ = (
+        Index("ix_trace_events_task_id", "task_id"),
+        Index(
+            "ix_trace_events_signatures",
+            "workspace_id",
+            postgresql_where=text("event_name = 'firewall.ips_signatures'"),
+        ),
+    )
     id: Mapped[uuid.UUID] = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)  # type: ignore[assignment]
     workspace_id: Mapped[uuid.UUID] = Column(  # type: ignore[assignment]
         UUID(as_uuid=True), ForeignKey("workspaces.id"), nullable=False
@@ -327,13 +355,22 @@ class WorkflowInstance(Base):
     """Aggregate state of a whole workflow (all tasks sharing a root task id)."""
 
     __tablename__ = "workflow_instances"
+    __table_args__ = (
+        UniqueConstraint(
+            "workspace_id", "root_task_id", name="uq_workflow_instances_workspace_root"
+        ),
+        Index(
+            "ix_workflow_instances_quarantined",
+            "workspace_id",
+            postgresql_where=text("quarantined"),
+        ),
+    )
     id: Mapped[uuid.UUID] = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)  # type: ignore[assignment]
     workspace_id: Mapped[uuid.UUID] = Column(  # type: ignore[assignment]
         UUID(as_uuid=True), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False
     )
-    root_task_id: Mapped[uuid.UUID] = Column(  # type: ignore[assignment]
-        UUID(as_uuid=True), ForeignKey("tasks.id", ondelete="CASCADE"), unique=True, nullable=False
-    )
+    # Chosen by the client, so not necessarily the id of a stored task
+    root_task_id: Mapped[uuid.UUID] = Column(UUID(as_uuid=True), nullable=False)  # type: ignore[assignment]
     node_count: Mapped[int] = Column(Integer, default=0, nullable=False)  # type: ignore[assignment]
     depth: Mapped[int] = Column(Integer, default=0, nullable=False)  # type: ignore[assignment]
     cumulative_risk: Mapped[float] = Column(Float, default=0.0, nullable=False)  # type: ignore[assignment]
@@ -451,7 +488,8 @@ class TelemetryRow(Base):
     latency_ms: Mapped[int | None] = Column(Integer, default=0)  # type: ignore[assignment]
     groq_called: Mapped[bool | None] = Column(Boolean, default=False)  # type: ignore[assignment]
     groq_rationale: Mapped[str | None] = Column(Text, nullable=True)  # type: ignore[assignment]
-    payload_snapshot: Mapped[Any] = Column(JSONB, nullable=True)  # type: ignore[assignment]  # truncated payload for audit
+    # No longer written, as nothing reads it. Drop it once every server runs without it.
+    payload_snapshot: Mapped[Any] = Column(JSONB, nullable=True)  # type: ignore[assignment]
 
     created_at: Mapped[datetime | None] = Column(DateTime(timezone=True), default=datetime.utcnow)  # type: ignore[assignment]
 
@@ -501,6 +539,11 @@ class SOCAlert(Base):
     """SOC-facing triage object, separate from raw violations."""
 
     __tablename__ = "soc_alerts"
+    __table_args__ = (
+        Index("ix_soc_alerts_task_id", "task_id"),
+        Index("ix_soc_alerts_source_violation_id", "source_violation_id"),
+        Index("ix_soc_alerts_workspace_created", "workspace_id", "created_at"),
+    )
     id: Mapped[uuid.UUID] = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)  # type: ignore[assignment]
     workspace_id: Mapped[uuid.UUID] = Column(  # type: ignore[assignment]
         UUID(as_uuid=True), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False
@@ -603,9 +646,9 @@ class WorkspaceSpendLimit(Base):
         nullable=False,
     )
     monthly_budget_usd: Mapped[float] = Column(Float, default=1000.0, nullable=False)  # type: ignore[assignment]
-    token_budget: Mapped[int] = Column(Integer, default=10000000, nullable=False)  # type: ignore[assignment]
+    token_budget: Mapped[int] = Column(BigInteger, default=10000000, nullable=False)  # type: ignore[assignment]
     current_spend_usd: Mapped[float] = Column(Float, default=0.0, nullable=False)  # type: ignore[assignment]
-    current_tokens: Mapped[int] = Column(Integer, default=0, nullable=False)  # type: ignore[assignment]
+    current_tokens: Mapped[int] = Column(BigInteger, default=0, nullable=False)  # type: ignore[assignment]
     hard_limit_action: Mapped[str] = Column(String, default="block", nullable=False)  # type: ignore[assignment]  # block | warn
 
     alert_threshold_pct: Mapped[float] = Column(Float, default=80.0, nullable=False)  # type: ignore[assignment]
@@ -631,9 +674,9 @@ class AgentSpendLimit(Base):
         UUID(as_uuid=True), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False
     )
     monthly_budget_usd: Mapped[float] = Column(Float, default=100.0, nullable=False)  # type: ignore[assignment]
-    token_budget: Mapped[int] = Column(Integer, default=1000000, nullable=False)  # type: ignore[assignment]
+    token_budget: Mapped[int] = Column(BigInteger, default=1000000, nullable=False)  # type: ignore[assignment]
     current_spend_usd: Mapped[float] = Column(Float, default=0.0, nullable=False)  # type: ignore[assignment]
-    current_tokens: Mapped[int] = Column(Integer, default=0, nullable=False)  # type: ignore[assignment]
+    current_tokens: Mapped[int] = Column(BigInteger, default=0, nullable=False)  # type: ignore[assignment]
     is_active: Mapped[bool] = Column(Boolean, default=True, nullable=False)  # type: ignore[assignment]
     created_at: Mapped[datetime | None] = Column(DateTime(timezone=True), default=datetime.utcnow)  # type: ignore[assignment]
     updated_at: Mapped[datetime | None] = Column(  # type: ignore[assignment]
@@ -683,6 +726,11 @@ class WorkspaceMember(Base):
     )  # explicit permission grant overrides
     is_active: Mapped[bool] = Column(Boolean, default=True, nullable=False)  # type: ignore[assignment]
     scim_external_id: Mapped[str | None] = Column(String, nullable=True)  # type: ignore[assignment]
+    # A pending invite. Accepting it links the person's account to the workspace.
+    invite_token_hash: Mapped[str | None] = Column(  # type: ignore[assignment]
+        String, nullable=True, unique=True, index=True
+    )
+    invite_expires_at: Mapped[datetime | None] = Column(DateTime(timezone=True), nullable=True)  # type: ignore[assignment]
     created_at: Mapped[datetime | None] = Column(DateTime(timezone=True), default=datetime.utcnow)  # type: ignore[assignment]
     updated_at: Mapped[datetime | None] = Column(  # type: ignore[assignment]
         DateTime(timezone=True), default=datetime.utcnow, onupdate=datetime.utcnow
@@ -866,6 +914,22 @@ class DlpPolicy(Base):
     )
 
 
+class DlpToken(Base):
+    """An encrypted value that a token stands for."""
+
+    __tablename__ = "dlp_tokens"
+    workspace_id: Mapped[uuid.UUID] = Column(  # type: ignore[assignment]
+        UUID(as_uuid=True), ForeignKey("workspaces.id", ondelete="CASCADE"), primary_key=True
+    )
+    token: Mapped[str] = Column(String, primary_key=True)  # type: ignore[assignment]
+    key_id: Mapped[str] = Column(String, nullable=False)  # type: ignore[assignment]
+    nonce: Mapped[bytes] = Column(LargeBinary, nullable=False)  # type: ignore[assignment]
+    ciphertext: Mapped[bytes] = Column(LargeBinary, nullable=False)  # type: ignore[assignment]
+    expires_at: Mapped[datetime] = Column(  # type: ignore[assignment]
+        DateTime(timezone=True), nullable=False, index=True
+    )
+
+
 # ---------------------------------------------------------------------------
 # Self-serve SaaS Accounts, API Keys & BYOK LLM Configuration
 # ---------------------------------------------------------------------------
@@ -910,7 +974,7 @@ class AccountWorkspace(Base):
         nullable=False,
         index=True,
     )
-    role: Mapped[str] = Column(String, default="owner", nullable=False)  # type: ignore[assignment]  # owner | admin | member
+    role: Mapped[str] = Column(String, default="owner", nullable=False)  # type: ignore[assignment]  # owner | member (role in workspace_members)
     created_at: Mapped[datetime | None] = Column(  # type: ignore[assignment]
         DateTime(timezone=True), default=datetime.utcnow
     )
@@ -1009,6 +1073,9 @@ class UsageMeter(Base):
     """Monthly inspection usage counter per workspace for quota enforcement."""
 
     __tablename__ = "usage_meters"
+    __table_args__ = (
+        UniqueConstraint("workspace_id", "period", name="uq_usage_meters_workspace_period"),
+    )
 
     id: Mapped[uuid.UUID] = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)  # type: ignore[assignment]
     workspace_id: Mapped[uuid.UUID] = Column(  # type: ignore[assignment]
@@ -1021,7 +1088,7 @@ class UsageMeter(Base):
     inspections_count: Mapped[int] = Column(Integer, default=0, nullable=False)  # type: ignore[assignment]
     llm_inspections_count: Mapped[int] = Column(Integer, default=0, nullable=False)  # type: ignore[assignment]
     api_calls_count: Mapped[int] = Column(Integer, default=0, nullable=False)  # type: ignore[assignment]
-    bandwidth_bytes: Mapped[int] = Column(Integer, default=0, nullable=False)  # type: ignore[assignment]
+    bandwidth_bytes: Mapped[int] = Column(BigInteger, default=0, nullable=False)  # type: ignore[assignment]
 
     # Tier limits (denormalized for fast enforcement)
     inspections_limit: Mapped[int] = Column(Integer, default=10000, nullable=False)  # type: ignore[assignment]
@@ -1062,6 +1129,7 @@ class STIXObject(Base):
     """Persisted STIX 2.1 object within a TAXII collection."""
 
     __tablename__ = "stix_objects"
+    __table_args__ = (Index("ix_stix_objects_workspace_source", "workspace_id", "source"),)
     id: Mapped[uuid.UUID] = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)  # type: ignore[assignment]
     workspace_id: Mapped[uuid.UUID] = Column(  # type: ignore[assignment]
         UUID(as_uuid=True), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False
@@ -1076,7 +1144,7 @@ class STIXObject(Base):
     stix_type: Mapped[str] = Column(String, nullable=False, index=True)  # type: ignore[assignment]  # e.g. "indicator"
     spec_version: Mapped[str] = Column(String, default="2.1", nullable=False)  # type: ignore[assignment]
     stix_data: Mapped[Any] = Column(JSONB, nullable=False)  # type: ignore[assignment]  # Full STIX JSON object
-    source: Mapped[str] = Column(String, default="internal", nullable=False)  # type: ignore[assignment]  # internal | taxii-api | external-feed
+    source: Mapped[str] = Column(String, default="internal", nullable=False)  # type: ignore[assignment]  # firewall-inspection | taxii-api | feed:<id>
     created_at: Mapped[datetime | None] = Column(  # type: ignore[assignment]
         DateTime(timezone=True), default=datetime.utcnow, index=True
     )
@@ -1099,7 +1167,8 @@ class ThreatFeed(Base):
     poll_interval_minutes: Mapped[int] = Column(Integer, default=60, nullable=False)  # type: ignore[assignment]
     enabled: Mapped[bool] = Column(Boolean, default=True, nullable=False)  # type: ignore[assignment]
     last_polled_at: Mapped[datetime | None] = Column(DateTime(timezone=True), nullable=True)  # type: ignore[assignment]
-    last_poll_status: Mapped[str | None] = Column(String, nullable=True)  # type: ignore[assignment]  # success | error | empty
+    last_poll_status: Mapped[str | None] = Column(String, nullable=True)  # type: ignore[assignment]  # success | empty | partial | error: ...
+    added_after: Mapped[str | None] = Column(String, nullable=True)  # type: ignore[assignment]  # where to go on, in the feed's own time
     objects_received: Mapped[int | None] = Column(Integer, default=0)  # type: ignore[assignment]
     created_at: Mapped[datetime | None] = Column(  # type: ignore[assignment]
         DateTime(timezone=True), default=datetime.utcnow

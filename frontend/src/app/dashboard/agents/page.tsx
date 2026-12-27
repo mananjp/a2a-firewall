@@ -4,6 +4,7 @@ import { useState, useCallback, type FormEvent } from "react";
 import { agents, agentSecurity, ips } from "@/lib/api";
 import { usePolling } from "@/hooks/use-polling";
 import type { Agent, AgentWithKey, AgentVulnerability, InventoryComponent } from "@/lib/types";
+import { PermissionsDialog } from "@/components/agents/permissions-dialog";
 import { PageHeader } from "@/components/layout/page-header";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -24,6 +25,7 @@ import {
   Package,
   Layers,
   RotateCcw,
+  Send,
   X,
 } from "lucide-react";
 
@@ -38,6 +40,9 @@ export default function AgentsPage() {
     api_key: string;
   } | null>(null);
   const [copied, setCopied] = useState(false);
+
+  const [permissionsOf, setPermissionsOf] = useState<Agent | null>(null);
+  const closePermissions = useCallback(() => setPermissionsOf(null), []);
 
   // Vulnerability & Inventory Modal State
   const [selectedAgent, setSelectedAgent] = useState<Agent | null>(null);
@@ -259,6 +264,7 @@ export default function AgentsPage() {
                 <th className="px-5 py-3 font-medium">Agent Name</th>
                 <th className="px-5 py-3 font-medium">Status</th>
                 <th className="px-5 py-3 font-medium">Agent UUID</th>
+                <th className="px-5 py-3 font-medium">Permissions</th>
                 <th className="px-5 py-3 font-medium">CVE / Stack</th>
                 <th className="px-5 py-3 font-medium text-right">Actions</th>
               </tr>
@@ -284,6 +290,15 @@ export default function AgentsPage() {
                   </td>
                   <td className="px-5 py-3.5 font-mono text-[12px] text-ink-muted">
                     {a.id}
+                  </td>
+                  <td className="px-5 py-3.5">
+                    <button
+                      onClick={() => setPermissionsOf(a)}
+                      className="flex items-center gap-1.5 whitespace-nowrap text-xs text-accent hover:underline font-mono bg-accent/10 px-2 py-1 rounded border border-accent/20"
+                    >
+                      <Send size={12} />
+                      <span>May send to</span>
+                    </button>
                   </td>
                   <td className="px-5 py-3.5">
                     <button
@@ -335,6 +350,14 @@ export default function AgentsPage() {
           </table>
         )}
       </div>
+
+      {permissionsOf && data && (
+        <PermissionsDialog
+          agent={permissionsOf}
+          others={data.filter((a) => a.id !== permissionsOf.id)}
+          onClose={closePermissions}
+        />
+      )}
 
       {/* Software Inventory & Vulnerability Modal */}
       {selectedAgent && (

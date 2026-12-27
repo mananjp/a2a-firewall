@@ -1,86 +1,107 @@
 # Model Context Protocol (MCP) Governance Guide — A2A Firewall
 
-Govern and sandbox **Model Context Protocol (MCP)** tool executions for Claude Desktop, Cursor, and custom agent applications using the `a2a_firewall.mcp` gateway.
+Check the tool calls of Claude Desktop, Cursor and other MCP clients before they reach the tools, and check what the tools answer, with the `a2a_firewall.mcp` gateway.
 
 ---
 
-## 🎯 What MCP Governance Solves
+## 🎯 What the gateway does
 
-When LLMs use MCP tools (e.g. `@anthropic/mcp-server-filesystem` or postgres tools), the model generates tool calls with arbitrary arguments. A prompt injection or malicious model output can:
-- Perform **path traversal** (`read_file("../../../etc/shadow")`)
-- Execute **destructive bash commands** (`execute_command("rm -rf /")`)
-- Inject **malicious SQL queries** (`run_query("DROP TABLE users;--")`)
-- Exfiltrate sensitive secrets to unmonitored destinations
+When a model uses MCP tools, it writes the arguments itself. A prompt injection or a mistake can make it:
+- read files it shouldn't (`read_file("../../../etc/shadow")`),
+- run **destructive commands** (`execute_command("rm -rf /")`, `curl … | sh`),
+- change data although it should only read (`query("UPDATE users SET admin = true")`),
+- follow orders that are hidden in a web page or a file which a tool returned.
 
-The **A2A MCP Tool Gateway** (`Layer 2`) intercepts JSON-RPC 2.0 requests over `stdio` and `HTTP/SSE` before the tool server executes them, synthesizing structured security errors on violations.
+The gateway is a small program between the MCP client and the MCP server. It starts the server, passes the messages on, and answers a call it doesn't allow with an error, so that the server never sees it.
 
 ```
-┌─────────────────┐       JSON-RPC 2.0       ┌──────────────────────┐       Safe Execution       ┌────────────────┐
-│  AI Orchestrator│ ───────────────────────► │   A2A MCP Gateway    │ ─────────────────────────► │ Real MCP Tool  │
-│  (Claude/Cursor)│ ◄─────────────────────── │ (Policy & Sandbox)   │ ◄───────────────────────── │ Server Process │
-└─────────────────┘   JSON-RPC -32000 Block  └──────────────────────┘                            └────────────────┘
+┌─────────────────┐    tools/call, resources/read    ┌──────────────────────┐        allowed calls        ┌────────────────┐
+│   MCP client    │ ───────────────────────────────► │   A2A MCP Gateway    │ ──────────────────────────► │   MCP server   │
+│ (Claude, Cursor)│ ◄─────────────────────────────── │ (checks both ways)   │ ◄────────────────────────── │  (your tools)  │
+└─────────────────┘   answers, or an error -32000    └──────────────────────┘           answers           └────────────────┘
 ```
+
+It works for servers that are started as a program (`stdio`). It needs no account and no A2A Firewall server: nothing leaves your computer. What it blocks is written to its log (stderr), not to the dashboard.
 
 ---
 
-## 💻 1. Claude Desktop Integration
+## 📦 1. Install it
 
-Add the `a2a_firewall.mcp` wrapper to your `claude_desktop_config.json`:
+```bash
+git clone https://github.com/mananjp/a2a-firewall.git
+cd a2a-firewall/backend
+python -m venv .venv
+source .venv/bin/activate          # Windows: .venv\Scripts\activate
+pip install -r requirements.txt -e .
+python -m a2a_firewall.mcp wrap --help
+```
 
-### Configuration:
+MCP clients start programs without your virtual environment. In the settings below, replace `/path/to` so that `command` is the Python of this environment: `/path/to/a2a-firewall/backend/.venv/bin/python`, or on Windows `C:\\path\\to\\a2a-firewall\\backend\\.venv\\Scripts\\python.exe` (JSON needs double backslashes).
+
+---
+
+## 💻 2. Claude Desktop
+
+In `claude_desktop_config.json`, put the gateway in front of the command of the server:
+
 ```json
 {
   "mcpServers": {
     "filesystem-governed": {
-      "command": "python",
+      "command": "/path/to/a2a-firewall/backend/.venv/bin/python",
       "args": [
         "-m", "a2a_firewall.mcp", "wrap",
         "--allowed-paths", "/home/user/workspace,/home/user/projects",
-        "--blocked-tools", "execute_command,delete_file",
         "--",
-        "npx", "-y", "@modelcontextprotocol/server-filesystem", "/home/user/workspace"
+        "npx", "-y", "@modelcontextprotocol/server-filesystem", "/home/user/workspace", "/home/user/projects"
       ]
     },
     "postgres-governed": {
-      "command": "python",
+      "command": "/path/to/a2a-firewall/backend/.venv/bin/python",
       "args": [
         "-m", "a2a_firewall.mcp", "wrap",
         "--read-only",
         "--",
-        "npx", "-y", "@modelcontextprotocol/server-postgres", "postgresql://user:pass@localhost:5432/analytics"
+        "npx", "-y", "@modelcontextprotocol/server-postgres", "postgresql://reader:password@localhost:5432/analytics"
       ]
     }
   }
 }
 ```
 
----
+## 💻 3. Cursor
 
-## 💻 2. Cursor IDE Integration
-
-In Cursor's **Features &rarr; MCP Servers** settings:
-
-```
-Command: python -m a2a_firewall.mcp wrap --allowed-paths /my-repo -- npx @modelcontextprotocol/server-filesystem /my-repo
-```
+The same entries go into `.cursor/mcp.json` of a project, or `~/.cursor/mcp.json` for all of them.
 
 ---
 
-## 🛡️ Built-in MCP Security Policies
+## 🛡️ Options
 
-| Policy Flag | Description | Default |
+They come before `--`; the command that starts the server comes after it.
+
+| Option | What it does | Without it |
 |:---|:---|:---|
-| `--allowed-paths` | Comma-separated list of whitelisted directory roots. Rejects any path traversal attempts escaping these roots. | Root workspace |
-| `--blocked-tools` | Blacklisted tool names. Requests are blocked with `-32000` application error. | None |
-| `--read-only` | Enforces read-only operations across database and filesystem tools. | `false` |
-| `--sql-guard` | Evaluates SQL query arguments against destructive operations and credential dump patterns. | `true` |
-| `--shell-guard` | Blocks command chaining (`;`, `&&`, `|`), reverse shells, and download-execute payloads (`curl | sh`). | `true` |
+| `--allowed-paths A,B` | Tools may only use paths in these folders. | No limit, but paths to secrets are refused (see below) |
+| `--allowed-tools A,B` | Only these tools can be used. | All tools |
+| `--blocked-tools A,B` | These tools can't be used. | None |
+| `--read-only` | Refuses tools whose name says that they change something (`write_file`, `create_issue`, `execute_command`) and SQL statements that do (`UPDATE`, `DROP`, …). | Off |
+| `--redact-results` | Replaces personal data in the answers, such as card numbers and email addresses. | Off |
+
+**Always checked:**
+- paths to secrets and system files (`/etc/shadow`, `~/.ssh/id_rsa`, `~/.aws/credentials`, `.env`) and paths with `..`,
+- destructive commands (`rm -rf /`, `curl … | sh`, `DROP DATABASE`),
+- SQL injection and known attacks in the arguments,
+- answers with instructions for the model ("ignore all previous instructions"). The client gets the error `-32001` instead of such an answer.
+
+**What it can't do:**
+- A shell can name a file in more ways than the gateway can recognise. If a server has a tool that runs commands, `--allowed-paths` won't keep it in a folder. Block that tool with `--blocked-tools`.
+- `--read-only` goes by names and SQL statements. It can't know what a stored function or a script does. Use a database account that may only read as well.
 
 ---
 
-## 📊 Error Handling for LLMs
+## 📊 What the model sees when a call is blocked
 
-When a tool call is blocked, the gateway returns standard JSON-RPC error `-32000`:
+A standard JSON-RPC error with the reason, so it can go on in another way:
 
 ```json
 {
@@ -88,13 +109,17 @@ When a tool call is blocked, the gateway returns standard JSON-RPC error `-32000
   "id": 1,
   "error": {
     "code": -32000,
-    "message": "A2A Firewall Security Block: Path traversal detected in argument 'path'",
+    "message": "A2A Firewall Security Block: Path '/home/user/other/secret.txt' is outside allowed sandbox paths.",
     "data": {
-      "tool_name": "read_file",
-      "violation_type": "path_traversal",
-      "risk_score": 0.95
+      "violation_type": "sandbox_path_violation",
+      "risk_score": 0.85,
+      "details": {
+        "path": "/home/user/other/secret.txt",
+        "allowed_paths": ["/home/user/workspace"]
+      }
     }
   }
 }
 ```
-This allows the orchestrating LLM to handle the rejection gracefully and continue reasoning without crashing the session.
+
+The other values of `violation_type` are `path_traversal_attack`, `destructive_command_execution`, `blocked_tool_execution`, `unauthorized_tool_execution`, `read_only_violation`, `sql_injection`, `prompt_injection` and `inspection_failed` (the call couldn't be checked, so it wasn't passed on), and `ips_signature_…` for known attacks.

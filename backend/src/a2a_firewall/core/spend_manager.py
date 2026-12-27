@@ -8,10 +8,11 @@ from __future__ import annotations
 
 import math
 import uuid
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import or_, select, update
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from a2a_firewall.db.models import AgentSpendLimit, SpendLedger, WorkspaceSpendLimit
@@ -44,31 +45,64 @@ def calculate_cost_usd(tokens: int, model_name: str | None = None) -> float:
     return round((tokens / 1_000_000.0) * rate, 6)
 
 
+def budget_month_start(now: datetime, reset_day: int) -> datetime:
+    """When the budget month that ``now`` is in began."""
+    start = now.replace(day=reset_day, hour=0, minute=0, second=0, microsecond=0)
+    if start > now:
+        last_month = now.replace(day=1) - timedelta(days=1)
+        start = start.replace(year=last_month.year, month=last_month.month)
+    return start
+
+
 async def get_or_create_workspace_spend_limit(
     workspace_id: uuid.UUID, db: AsyncSession
 ) -> WorkspaceSpendLimit:
-    """Retrieve or initialize default workspace spend limits."""
+    """Retrieve the workspace spend limits with what was used in the current budget month."""
+    now = datetime.now(UTC)
     stmt = select(WorkspaceSpendLimit).where(WorkspaceSpendLimit.workspace_id == workspace_id)
-    res = await db.execute(stmt)
-    ws_limit = res.scalar_one_or_none()
-
+    ws_limit = (await db.execute(stmt)).scalar_one_or_none()
     if ws_limit is None:
-        ws_limit = WorkspaceSpendLimit(
-            workspace_id=workspace_id,
-            monthly_budget_usd=1000.0,
-            token_budget=10_000_000,
-            current_spend_usd=0.0,
-            current_tokens=0,
-            hard_limit_action="block",
-            alert_threshold_pct=80.0,
-            reset_day_of_month=1,
-            last_reset_at=datetime.utcnow(),
+        # The defaults are in the model. Another message may be the first at the same moment.
+        await db.execute(
+            insert(WorkspaceSpendLimit)
+            .values(workspace_id=workspace_id, last_reset_at=now)
+            .on_conflict_do_nothing(index_elements=[WorkspaceSpendLimit.workspace_id])
         )
-        db.add(ws_limit)
         await db.commit()
-        await db.refresh(ws_limit)
+        ws_limit = (await db.execute(stmt)).scalar_one()
 
+    month_start = budget_month_start(now, ws_limit.reset_day_of_month or 1)
+    if ws_limit.last_reset_at is None or ws_limit.last_reset_at < month_start:
+        await _start_new_month(workspace_id, month_start, now, db)
+        await db.refresh(ws_limit)
     return ws_limit
+
+
+async def _start_new_month(
+    workspace_id: uuid.UUID, month_start: datetime, now: datetime, db: AsyncSession
+) -> None:
+    """Set what was used back to zero, for the workspace and its agents."""
+    nothing_used = {"current_spend_usd": 0.0, "current_tokens": 0}
+    reset = await db.execute(
+        update(WorkspaceSpendLimit)
+        .where(
+            WorkspaceSpendLimit.workspace_id == workspace_id,
+            or_(
+                WorkspaceSpendLimit.last_reset_at.is_(None),
+                WorkspaceSpendLimit.last_reset_at < month_start,
+            ),
+        )
+        .values(last_reset_at=now, **nothing_used),
+        execution_options={"synchronize_session": False},
+    )
+    if reset.rowcount:  # and not by another message in the meantime
+        await db.execute(
+            update(AgentSpendLimit)
+            .where(AgentSpendLimit.workspace_id == workspace_id)
+            .values(**nothing_used),
+            execution_options={"synchronize_session": False},
+        )
+    await db.commit()
 
 
 async def check_spend_limits(
@@ -153,23 +187,27 @@ async def record_spend_transaction(
     """Record consumption into SpendLedger and update current workspace & agent spend totals."""
     cost = calculate_cost_usd(tokens, model_name)
 
-    # 1. Update workspace totals
-    ws_limit = await get_or_create_workspace_spend_limit(workspace_id, db)
-    ws_limit.current_spend_usd = float(ws_limit.current_spend_usd or 0.0) + cost
-    ws_limit.current_tokens = int(ws_limit.current_tokens or 0) + tokens
-    ws_limit.updated_at = datetime.utcnow()
-
-    # 2. Update agent totals if configured
+    # 1. Update the totals. The database adds them up, so that messages at the same moment
+    # all count.
+    await get_or_create_workspace_spend_limit(workspace_id, db)
+    totals: list[tuple[Any, Any]] = [
+        (WorkspaceSpendLimit, WorkspaceSpendLimit.workspace_id == workspace_id)
+    ]
     if agent_id:
-        agent_stmt = select(AgentSpendLimit).where(AgentSpendLimit.agent_id == agent_id)
-        agent_res = await db.execute(agent_stmt)
-        ag_limit = agent_res.scalar_one_or_none()
-        if ag_limit:
-            ag_limit.current_spend_usd = float(ag_limit.current_spend_usd or 0.0) + cost
-            ag_limit.current_tokens = int(ag_limit.current_tokens or 0) + tokens
-            ag_limit.updated_at = datetime.utcnow()
+        totals.append((AgentSpendLimit, AgentSpendLimit.agent_id == agent_id))
+    for limit, condition in totals:
+        await db.execute(
+            update(limit)
+            .where(condition)
+            .values(
+                current_spend_usd=limit.current_spend_usd + cost,
+                current_tokens=limit.current_tokens + tokens,
+                updated_at=datetime.now(UTC),
+            ),
+            execution_options={"synchronize_session": False},
+        )
 
-    # 3. Write immutable ledger entry
+    # 2. Write immutable ledger entry
     ledger = SpendLedger(
         workspace_id=workspace_id,
         agent_id=agent_id,
@@ -178,7 +216,7 @@ async def record_spend_transaction(
         cost_usd=cost,
         model_name=model_name,
         operation=operation,
-        created_at=datetime.utcnow(),
+        created_at=datetime.now(UTC),
     )
     db.add(ledger)
     await db.commit()

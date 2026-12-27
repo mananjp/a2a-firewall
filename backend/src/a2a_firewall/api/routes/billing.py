@@ -8,15 +8,47 @@ from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from a2a_firewall.api.access import OWNER
 from a2a_firewall.api.deps import get_current_account
+from a2a_firewall.core.actor import Actor
+from a2a_firewall.core.audit_logger import add_audit_entry
 from a2a_firewall.core.config import settings
+from a2a_firewall.core.quota_manager import effective_tier
 from a2a_firewall.core.razorpay_client import RazorpayClientError, razorpay_client
 from a2a_firewall.db.database import get_db
-from a2a_firewall.db.models import Account, BillingSubscription
+from a2a_firewall.db.models import Account, AccountWorkspace, BillingSubscription, Workspace
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
+
+RAZORPAY = Actor("Razorpay", "system", role="none", permissions=frozenset())
+
+
+async def _set_tier(
+    db: AsyncSession, account: Account, tier: str, reason: str, actor: Actor | None = None
+) -> None:
+    """Change an account's plan and record it in every workspace the account owns."""
+    before = account.tier
+    if before == tier:
+        return
+    account.tier = tier
+    owned = await db.execute(
+        select(Workspace)
+        .join(AccountWorkspace, AccountWorkspace.workspace_id == Workspace.id)
+        .where(AccountWorkspace.account_id == account.id, AccountWorkspace.role == OWNER)
+    )
+    for ws in owned.scalars().all():
+        add_audit_entry(
+            db,
+            ws,
+            "billing.plan_changed",
+            "account",
+            account.id,
+            f"The plan changed from {before} to {tier}: {reason}",
+            {"before": {"plan": before}, "after": {"plan": tier}},
+            actor,
+        )
 
 
 def _is_local_subscription_id(sub_id: str | None) -> bool:
@@ -384,7 +416,7 @@ async def verify_subscription(
 
     resolved_tier: str = sub.tier or "pro"
     sub.status = "active"
-    current_account.tier = resolved_tier
+    await _set_tier(db, current_account, resolved_tier, "payment confirmed")
     await db.commit()
 
     logger.info(
@@ -405,7 +437,7 @@ async def demo_upgrade(
     if body.tier not in ("free", "pro", "team", "enterprise"):
         raise HTTPException(status_code=400, detail="Invalid tier.")
 
-    current_account.tier = body.tier
+    await _set_tier(db, current_account, body.tier, "demo billing, no payment")
     await db.commit()
 
     logger.info(f"Demo upgrade: Account {current_account.email} set to {body.tier}.")
@@ -439,15 +471,19 @@ async def get_subscription(
             if rzp_sub.get("status") and rzp_sub["status"] != sub.status:
                 sub.status = rzp_sub["status"]
                 if sub.status == "active":
-                    current_account.tier = getattr(sub, "tier", "pro") or "pro"
+                    await _set_tier(
+                        db, current_account, sub.tier or "pro", "subscription active", RAZORPAY
+                    )
                 elif sub.status in ("cancelled", "halted", "expired"):
-                    current_account.tier = "free"
+                    await _set_tier(
+                        db, current_account, "free", f"subscription {sub.status}", RAZORPAY
+                    )
                 await db.commit()
         except RazorpayClientError:
             pass
 
     return {
-        "tier": current_account.tier,
+        "tier": effective_tier(current_account.tier),
         "subscription": {
             "id": str(sub.id),
             "razorpay_subscription_id": sub.razorpay_subscription_id,
@@ -484,10 +520,10 @@ async def cancel_subscription(
             )
             if resp.get("status") == "cancelled":
                 sub.status = "cancelled"
-                current_account.tier = "free"
+                await _set_tier(db, current_account, "free", "subscription cancelled")
         else:
             sub.status = "cancelled"
-            current_account.tier = "free"
+            await _set_tier(db, current_account, "free", "subscription cancelled")
 
         sub.cancel_at_period_end = True
         await db.commit()
@@ -547,14 +583,11 @@ async def razorpay_webhook(
                 if status == "active":
                     # Update tier based on subscription record or plan string
                     sub_tier = getattr(subscription, "tier", None)
-                    if sub_tier in ("pro", "team", "enterprise"):
-                        account.tier = sub_tier
-                    elif "team" in subscription.plan_id.lower():
-                        account.tier = "team"
-                    else:
-                        account.tier = "pro"
+                    if sub_tier not in ("pro", "team", "enterprise"):
+                        sub_tier = "team" if "team" in subscription.plan_id.lower() else "pro"
+                    await _set_tier(db, account, sub_tier, "subscription active", RAZORPAY)
                 elif status in ("cancelled", "halted", "completed", "expired"):
-                    account.tier = "free"
+                    await _set_tier(db, account, "free", f"subscription {status}", RAZORPAY)
 
             await db.commit()
 

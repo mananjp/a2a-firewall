@@ -51,7 +51,7 @@ class ProviderConfig:
     max_retries: int = 2
     model: str | None = None
     extra_headers: dict[str, str] = field(default_factory=dict)
-    transport: Any = None  # httpx.BaseTransport for test injection
+    transport: Any = None  # an httpx transport, e.g. outbound_transport()
 
 
 # Generic internal request shape for unified governance.

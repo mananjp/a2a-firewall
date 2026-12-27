@@ -1,305 +1,170 @@
 # Copyright (c) 2026 Manan Jayeshkumar Panchal.
 # Licensed under the Apache License, Version 2.0.
-"""Secure DLP token vault with AES-256-GCM encryption and HMAC-SHA256 lookup.
+"""DLP token vault: puts tokens in the place of personal data and restores it later.
 
-Replaces the in-memory ``TokenVault`` in ``dlp_tokenizer.py`` with a
-production-grade vault that:
-
-- Generates random tokens (``tok_<entity_type>_<random>``) that never encode
-  the plaintext value.
-- Encrypts values at rest with **AES-256-GCM** using per-record 96-bit nonces,
-  and ``workspace_id|token`` as Additional Authenticated Data (AAD).
-- Uses a deterministic **HMAC-SHA256(index_key, entity_type:value)** lookup
-  index so the same value within a workspace always maps to the same token
-  (useful for joins / correlation), without leaking the plaintext.
-- Supports key rotation via a ``KeyProvider`` abstraction (env key now,
-  KMS/Vault in a future phase).
-- Audits every ``detokenize`` call via an ``AuditSink`` protocol.
-
-Storage is pluggable via the ``VaultStore`` protocol — an in-memory
-implementation is included for dev; a Postgres-backed implementation can
-be added by implementing ``VaultStore``.
+- A token is an HMAC-SHA256 of the value under a key of its workspace. The same value
+  always gets the same token there, and the token says nothing about the value.
+- The value is stored in ``dlp_tokens``, encrypted with **AES-256-GCM** and bound to its
+  workspace and token, until it was not tokenized again for ``KEEP_FOR``.
+- The keys come from a ``KeyProvider``: derived from a secret in the environment now,
+  from a KMS in a future version.
 """
 
 from __future__ import annotations
 
 import hashlib
 import hmac
+import logging
 import os
-import secrets
-from dataclasses import dataclass
+import re
+import uuid
 from datetime import UTC, datetime, timedelta
-from typing import Protocol
+from typing import Any, Protocol
 
-# ── Protocols for pluggable components ───────────────────────────────────
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from sqlalchemy import delete, select
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from a2a_firewall.core.config import settings
+from a2a_firewall.db.models import DlpToken
+
+logger = logging.getLogger(__name__)
+
+KEEP_FOR = timedelta(days=30)
+# Hexadecimal, so that a token ends where it should, whatever text follows it
+_TOKEN = re.compile(r"tok_[a-z0-9_]{1,30}?_[0-9a-f]{32}", re.IGNORECASE)
 
 
 class KeyProvider(Protocol):
-    """Provide data-encryption and index keys for a workspace."""
+    """Provides the keys of a workspace."""
 
     def current(self, workspace_id: str) -> tuple[str, bytes]:
-        """Return ``(key_id, 32-byte data key)`` used for new writes."""
+        """Return ``(key_id, 32-byte key)`` for values that are stored now."""
         ...
 
     def get(self, workspace_id: str, key_id: str) -> bytes:
-        """Return the data key for a historical ``key_id`` (rotation)."""
+        """Return the key with which a value was stored earlier."""
         ...
 
     def index_key(self, workspace_id: str) -> bytes:
-        """Return a separate 32-byte key for the deterministic lookup index."""
+        """Return a separate 32-byte key for the tokens."""
         ...
-
-
-class VaultStore(Protocol):
-    """Persist and retrieve encrypted vault records."""
-
-    def find_by_index(self, workspace_id: str, value_index: str) -> VaultRecord | None:
-        """Find an existing record by its deterministic HMAC index."""
-        ...
-
-    def get(self, workspace_id: str, token: str) -> VaultRecord | None:
-        """Retrieve a record by its token."""
-        ...
-
-    def put(self, record: VaultRecord) -> None:
-        """Persist a new vault record."""
-        ...
-
-
-class AuditSink(Protocol):
-    """Record audit events for DLP operations."""
-
-    def record(self, event: str, **fields: object) -> None:
-        """Log a DLP audit event."""
-        ...
-
-
-# ── Data structures ─────────────────────────────────────────────────────
-
-
-@dataclass
-class VaultRecord:
-    """An encrypted value stored in the vault."""
-
-    token: str
-    workspace_id: str
-    entity_type: str
-    ciphertext: bytes
-    nonce: bytes
-    key_id: str
-    value_index: str
-    classification: str
-    created_at: datetime
-    expires_at: datetime
-
-
-# ── In-memory implementations (dev / test) ───────────────────────────────
 
 
 class EnvKeyProvider:
-    """Derive keys from an environment secret (dev / single-node only).
-
-    Production deployments should replace this with a KMS-backed provider.
-    """
+    """Derives the keys from one secret."""
 
     def __init__(self, master_secret: str) -> None:
         self._master = master_secret.encode("utf-8")
 
     def _derive(self, workspace_id: str, purpose: str) -> bytes:
-        """HKDF-like derivation using HMAC-SHA256 (simplified)."""
-        return hmac.new(
-            self._master,
-            f"{workspace_id}:{purpose}".encode(),
-            hashlib.sha256,
-        ).digest()
+        message = f"{workspace_id}:{purpose}".encode()
+        return hmac.new(self._master, message, hashlib.sha256).digest()
 
     def current(self, workspace_id: str) -> tuple[str, bytes]:
         return "env-v1", self._derive(workspace_id, "data-key")
 
     def get(self, workspace_id: str, key_id: str) -> bytes:
-        # For the env provider, all key_ids resolve to the same derived key.
         return self._derive(workspace_id, "data-key")
 
     def index_key(self, workspace_id: str) -> bytes:
         return self._derive(workspace_id, "index-key")
 
 
-class InMemoryVaultStore:
-    """In-memory vault store for development and testing."""
-
-    def __init__(self) -> None:
-        self._by_index: dict[str, VaultRecord] = {}
-        self._by_token: dict[str, VaultRecord] = {}
-
-    def find_by_index(self, workspace_id: str, value_index: str) -> VaultRecord | None:
-        key = f"{workspace_id}:{value_index}"
-        return self._by_index.get(key)
-
-    def get(self, workspace_id: str, token: str) -> VaultRecord | None:
-        key = f"{workspace_id}:{token}"
-        return self._by_token.get(key)
-
-    def put(self, record: VaultRecord) -> None:
-        self._by_index[f"{record.workspace_id}:{record.value_index}"] = record
-        self._by_token[f"{record.workspace_id}:{record.token}"] = record
+def _configured_keys() -> KeyProvider:
+    secret = settings.DLP_VAULT_SECRET
+    # "change-this..." is the public placeholder of earlier .env.example files
+    return EnvKeyProvider(
+        settings.SECRET_KEY if not secret or secret.startswith("change-") else secret
+    )
 
 
-class LogAuditSink:
-    """Audit sink that logs to Python's logging framework."""
+class TokenVault:
+    """The tokens of one workspace. New ones only work after ``save``."""
 
-    def __init__(self) -> None:
-        import logging
+    def __init__(self, workspace_id: uuid.UUID, keys: KeyProvider | None = None) -> None:
+        self.workspace_id = workspace_id
+        self._keys = keys or _configured_keys()
+        self._new: dict[str, dict[str, Any]] = {}
 
-        self._logger = logging.getLogger("a2a_firewall.dlp.audit")
+    def _bound_to(self, token: str) -> bytes:
+        return f"{self.workspace_id}|{token}".encode()
 
-    def record(self, event: str, **fields: object) -> None:
-        self._logger.info("DLP audit: %s %s", event, fields)
+    def _digest(self, text: str) -> str:
+        index_key = self._keys.index_key(str(self.workspace_id))
+        return hmac.new(index_key, text.encode(), hashlib.sha256).hexdigest()
 
+    def hash(self, value: str) -> str:
+        """Return what stands for ``value`` for good: it cannot be restored or guessed.
 
-class NullAuditSink:
-    """No-op audit sink for testing."""
-
-    def __init__(self) -> None:
-        self.events: list[tuple[str, dict[str, object]]] = []
-
-    def record(self, event: str, **fields: object) -> None:
-        self.events.append((event, dict(fields)))
-
-
-# ── Core vault ───────────────────────────────────────────────────────────
-
-
-class SecureTokenVault:
-    """AES-256-GCM encrypted token vault with HMAC-SHA256 lookup index.
-
-    This is the production replacement for the in-memory ``TokenVault``
-    in ``dlp_tokenizer.py``.
-    """
-
-    def __init__(
-        self,
-        store: VaultStore,
-        keys: KeyProvider,
-        audit: AuditSink,
-        default_ttl_days: int = 30,
-    ) -> None:
-        self.store = store
-        self.keys = keys
-        self.audit = audit
-        self.default_ttl_days = default_ttl_days
-
-    def tokenize(
-        self,
-        *,
-        workspace_id: str,
-        entity_type: str,
-        value: str,
-        classification: str = "sensitive",
-        actor: str = "system",
-        ttl_days: int | None = None,
-    ) -> str:
-        """Encrypt and store ``value``, returning a stable opaque token.
-
-        If the same ``(workspace_id, entity_type, value)`` is tokenized again
-        before expiry, the existing token is returned (deterministic via HMAC
-        lookup index).
+        A plain SHA-256 could be: there are not that many card numbers.
         """
-        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        return self._digest(f"hash:{value}")
 
-        now = datetime.now(UTC)
-        ttl = ttl_days if ttl_days is not None else self.default_ttl_days
-
-        # Deterministic index for dedup
-        index = hmac.new(
-            self.keys.index_key(workspace_id),
-            f"{entity_type}:{value}".encode(),
-            hashlib.sha256,
-        ).hexdigest()
-
-        # Check for existing unexpired record
-        existing = self.store.find_by_index(workspace_id, index)
-        if existing is not None and existing.expires_at > now:
-            return existing.token
-
-        # Mint a new token (random, never derived from value)
-        token = f"tok_{entity_type}_{secrets.token_urlsafe(16)}"
-        key_id, key = self.keys.current(workspace_id)
-        nonce = os.urandom(12)
-        aad = f"{workspace_id}|{token}".encode()
-        ciphertext = AESGCM(key).encrypt(nonce, value.encode("utf-8"), aad)
-
-        self.store.put(
-            VaultRecord(
-                token=token,
-                workspace_id=workspace_id,
-                entity_type=entity_type,
-                ciphertext=ciphertext,
-                nonce=nonce,
-                key_id=key_id,
-                value_index=index,
-                classification=classification,
-                created_at=now,
-                expires_at=now + timedelta(days=ttl),
-            )
-        )
-        self.audit.record(
-            "dlp.tokenize",
-            actor=actor,
-            token=token,
-            entity_type=entity_type,
-            workspace_id=workspace_id,
-        )
+    def tokenize(self, value: str, kind: str) -> str:
+        """Return the token for ``value``. ``kind`` is the readable part of it."""
+        name = re.sub(r"[^a-z0-9]+", "_", kind.lower())[:30].strip("_") or "pii"
+        token = f"tok_{name}_{self._digest(f'{name}:{value}')[:32]}"
+        if token not in self._new:
+            key_id, key = self._keys.current(str(self.workspace_id))
+            nonce = os.urandom(12)
+            self._new[token] = {
+                "workspace_id": self.workspace_id,
+                "token": token,
+                "key_id": key_id,
+                "nonce": nonce,
+                "ciphertext": AESGCM(key).encrypt(nonce, value.encode(), self._bound_to(token)),
+            }
         return token
 
-    def detokenize(
-        self,
-        *,
-        workspace_id: str,
-        token: str,
-        actor: str,
-        purpose: str,
-    ) -> str:
-        """Decrypt and return the original value for ``token``.
-
-        Raises ``KeyError`` if the token is unknown or expired.
-        Every call is audited.
-        """
-        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-
-        record = self.store.get(workspace_id, token)
-        if record is None or record.expires_at <= datetime.now(UTC):
-            self.audit.record(
-                "dlp.detokenize.denied",
-                actor=actor,
-                token=token,
-                purpose=purpose,
-                workspace_id=workspace_id,
-                reason="unknown_or_expired",
-            )
-            raise KeyError("unknown or expired token")
-
-        key = self.keys.get(workspace_id, record.key_id)
-        aad = f"{workspace_id}|{token}".encode()
-        plaintext = AESGCM(key).decrypt(record.nonce, record.ciphertext, aad).decode("utf-8")
-
-        self.audit.record(
-            "dlp.detokenize",
-            actor=actor,
-            token=token,
-            purpose=purpose,
-            workspace_id=workspace_id,
+    async def save(self, db: AsyncSession) -> None:
+        """Store the tokens made so far, or keep known ones for longer. The caller commits."""
+        if not self._new:
+            return
+        statement = insert(DlpToken)
+        statement = statement.on_conflict_do_update(
+            index_elements=[DlpToken.workspace_id, DlpToken.token],
+            set_={
+                name: statement.excluded[name]
+                for name in ("key_id", "nonce", "ciphertext", "expires_at")
+            },
         )
-        return plaintext
+        expires_at = datetime.now(UTC) + KEEP_FOR
+        # In a fixed order, so that two requests with the same values cannot block each other
+        rows = [{**self._new[token], "expires_at": expires_at} for token in sorted(self._new)]
+        await db.execute(statement, rows)
+        self._new.clear()
+
+    async def restore(self, db: AsyncSession, text: str) -> tuple[str, int, int]:
+        """Put the values back. Returns the text, and how many tokens were restored and found.
+
+        Tokens that are unknown or expired stay in the text.
+        """
+        found = [match.lower() for match in _TOKEN.findall(text)]
+        if not found:
+            return text, 0, 0
+        rows = await db.scalars(
+            select(DlpToken).where(
+                DlpToken.workspace_id == self.workspace_id,
+                DlpToken.token.in_(set(found)),
+                DlpToken.expires_at > datetime.now(UTC),
+            )
+        )
+        values: dict[str, str] = {}
+        for row in rows:
+            key = self._keys.get(str(self.workspace_id), row.key_id)
+            try:
+                value = AESGCM(key).decrypt(row.nonce, row.ciphertext, self._bound_to(row.token))
+            except InvalidTag:
+                logger.warning("A DLP token cannot be decrypted: was DLP_VAULT_SECRET changed?")
+                continue
+            values[row.token] = value.decode()
+        restored = _TOKEN.sub(lambda m: values.get(m[0].lower(), m[0]), text)
+        return restored, sum(token in values for token in found), len(found)
 
 
-# ── Factory helper ───────────────────────────────────────────────────────
-
-
-def create_dev_vault(master_secret: str | None = None) -> SecureTokenVault:
-    """Create a vault suitable for development with in-memory storage."""
-    secret = master_secret or os.environ.get("DLP_VAULT_SECRET", "dev-vault-secret-change-me")
-    return SecureTokenVault(
-        store=InMemoryVaultStore(),
-        keys=EnvKeyProvider(secret),
-        audit=LogAuditSink(),
-    )
+async def delete_expired_tokens(db: AsyncSession) -> None:
+    """Forget the values nobody tokenized for a while. The caller commits."""
+    await db.execute(delete(DlpToken).where(DlpToken.expires_at < datetime.now(UTC)))

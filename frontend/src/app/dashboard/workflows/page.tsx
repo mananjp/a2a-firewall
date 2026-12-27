@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState, useCallback, useRef } from "react";
+import { useAccess } from "@/components/access";
 import { PageHeader } from "@/components/layout/page-header";
 import { Card, CardHeader, CardTitle, CardContent } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
@@ -56,12 +57,13 @@ function normalizeList(raw: WorkflowInstanceItem[]): WorkflowInstanceItem[] {
 }
 
 export default function WorkflowsPage() {
+  const canStop = useAccess().can("soc:write");
   const [workflows, setWorkflows] = useState<WorkflowInstanceItem[]>([]);
   const [selectedWorkflow, setSelectedWorkflow] = useState<WorkflowStateDetail | null>(null);
   const [selectedRootId, setSelectedRootId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [detailLoading, setDetailLoading] = useState(false);
-  const [quarantineLoading, setQuarantineLoading] = useState<string | null>(null);
+  const [busyRootId, setBusyRootId] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
   // Read by loadData so the auto-select below does not have to re-create
@@ -107,24 +109,30 @@ export default function WorkflowsPage() {
     loadData();
   }, [loadData]);
 
-  const handleQuarantine = async (rootTaskId: string) => {
+  // The list and the workflow that is open next to it
+  const refresh = async () => {
+    await loadData();
+    if (selectedRootIdRef.current) await handleSelectWorkflow(selectedRootIdRef.current);
+  };
+
+  const changeQuarantine = async (rootTaskId: string, quarantined: boolean) => {
     try {
-      setQuarantineLoading(rootTaskId);
-      const res = await workflowsApi.quarantine(rootTaskId);
+      setBusyRootId(rootTaskId);
+      const res = await (quarantined
+        ? workflowsApi.release(rootTaskId)
+        : workflowsApi.quarantine(rootTaskId));
       setStatusMessage(res.message);
     } catch (err) {
-      console.error("Quarantine failed:", err);
-      setStatusMessage("Quarantine request failed. See the server logs for details.");
+      setStatusMessage(
+        `Could not ${quarantined ? "release" : "quarantine"} the workflow: ${err instanceof Error ? err.message : "unknown error"}`
+      );
       return;
     } finally {
-      setQuarantineLoading(null);
+      setBusyRootId(null);
     }
-    // Refresh outside the try above so a failed reload cannot overwrite the
-    // status message of a quarantine that actually succeeded.
-    await loadData();
-    if (selectedRootIdRef.current === rootTaskId) {
-      await handleSelectWorkflow(rootTaskId);
-    }
+    // Outside the try above so a failed reload cannot overwrite the status message
+    // of a change that actually succeeded.
+    await refresh();
   };
 
   return (
@@ -132,14 +140,14 @@ export default function WorkflowsPage() {
       <PageHeader
         eyebrow="Graph-Level Runtime Security"
         title="Stateful Multi-Agent Workflows"
-        description="Continuous evaluation of the full agent execution graph — detecting circular delegations, fan-out explosions, cumulative risk accumulation, and instant cascade quarantine."
+        description="Every message is judged together with the rest of its workflow: loops between agents, unusually wide fan-out and risk that adds up. Quarantine a workflow to block all its further messages."
         trailing={
           <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-accent/10 text-accent border border-accent/20">
             Graph Engine
           </span>
         }
         action={
-          <Button variant="secondary" size="sm" onClick={loadData} disabled={loading}>
+          <Button variant="secondary" size="sm" onClick={refresh} disabled={loading}>
             <RotateCcw className="w-3.5 h-3.5 mr-1.5" />
             Refresh
           </Button>
@@ -197,7 +205,7 @@ export default function WorkflowsPage() {
             <div className="text-2xl font-bold text-block">
               {workflows.filter((w) => w.quarantined).length}
             </div>
-            <p className="text-xs text-ink-muted mt-1">Descendant tokens revoked</p>
+            <p className="text-xs text-ink-muted mt-1">Further messages are blocked</p>
           </CardContent>
         </Card>
       </div>
@@ -286,21 +294,23 @@ export default function WorkflowsPage() {
                             )}
                           </td>
                           <td className="p-3 text-right">
-                            {!wf.quarantined ? (
+                            {canStop && (
                               <Button
                                 variant="secondary"
                                 size="sm"
-                                className="text-[11px] h-7 px-2 text-block hover:bg-block/10 hover:border-block/30"
+                                className={`text-[11px] h-7 px-2 ${
+                                  wf.quarantined
+                                    ? ""
+                                    : "text-block hover:bg-block/10 hover:border-block/30"
+                                }`}
                                 onClick={(e) => {
                                   e.stopPropagation();
-                                  handleQuarantine(wf.root_task_id);
+                                  changeQuarantine(wf.root_task_id, wf.quarantined);
                                 }}
-                                disabled={quarantineLoading === wf.root_task_id}
+                                disabled={busyRootId === wf.root_task_id}
                               >
-                                Quarantine
+                                {wf.quarantined ? "Release" : "Quarantine"}
                               </Button>
-                            ) : (
-                              <span className="text-[11px] text-ink-muted font-mono">Quarantined</span>
                             )}
                           </td>
                         </tr>
@@ -422,17 +432,26 @@ export default function WorkflowsPage() {
                   </div>
                 </div>
 
-                {/* Quarantine Action */}
-                <Button
-                  variant="destructive"
-                  size="sm"
-                  className="w-full text-xs"
-                  onClick={() => handleQuarantine(selectedWorkflow.state.root_task_id)}
-                  disabled={quarantineLoading === selectedWorkflow.state.root_task_id}
-                >
-                  <ShieldAlert className="w-3.5 h-3.5 mr-1.5" />
-                  Quarantine Workflow & Revoke Child Tokens
-                </Button>
+                {/* Quarantine or release */}
+                {canStop && (
+                  <Button
+                    variant={selectedWorkflow.state.quarantined ? "secondary" : "destructive"}
+                    size="sm"
+                    className="w-full text-xs"
+                    onClick={() =>
+                      changeQuarantine(
+                        selectedWorkflow.state.root_task_id,
+                        selectedWorkflow.state.quarantined
+                      )
+                    }
+                    disabled={busyRootId === selectedWorkflow.state.root_task_id}
+                  >
+                    <ShieldAlert className="w-3.5 h-3.5 mr-1.5" />
+                    {selectedWorkflow.state.quarantined
+                      ? "Release Workflow"
+                      : "Quarantine Workflow (Block Further Messages)"}
+                  </Button>
+                )}
               </CardContent>
             </Card>
           ) : (

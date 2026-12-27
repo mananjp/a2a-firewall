@@ -139,7 +139,8 @@ def ips_signature_to_indicator(sig: dict[str, Any]) -> dict[str, Any]:
 
     pattern = sig.get("pattern", "")
     # STIX pattern — wrap the regex in a custom observable
-    stix_pattern = f"[x-a2a-payload:content MATCHES '{pattern}']"
+    escaped = pattern.replace("\\", "\\\\").replace("'", "\\'")
+    stix_pattern = f"[x-a2a-payload:content MATCHES '{escaped}']"
 
     labels = ["malicious-activity"]
     if sig.get("category") == "prompt_injection":

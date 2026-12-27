@@ -13,6 +13,8 @@ from typing import Any, cast
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from a2a_firewall.core.actor import FIREWALL
+from a2a_firewall.core.audit_logger import add_audit_entry
 from a2a_firewall.core.config import settings
 from a2a_firewall.core.quota_manager import (
     TIER_LIMITS,
@@ -21,16 +23,23 @@ from a2a_firewall.core.quota_manager import (
     record_inspection_usage,
 )
 from a2a_firewall.core.rate_limit import check_agent, check_agent_async, get_backend
+from a2a_firewall.core.workflow_engine import WORKFLOW_QUARANTINED, compute_workflow_state
+from a2a_firewall.core.workflow_quarantine import as_uuid, find_quarantine, load_workflow
 from a2a_firewall.db.models import (
     AgentIdentity,
     DelegationChain,
     EvidenceEnvelopeRow,
     ReviewItem,
+    SOCAlert,
     Task,
     TelemetryRow,
     TraceEvent,
     Violation,
+    WorkflowInstance,
 )
+from a2a_firewall.detection.attack_patterns import searchable_text
+from a2a_firewall.detection.indicators import find_indicators
+from a2a_firewall.detection.ips_signatures import get_engine
 from a2a_firewall.detection.layer0_preflight import preflight
 from a2a_firewall.detection.layer1_schema import validate_schema
 from a2a_firewall.detection.layer2_permissions import check_permissions
@@ -44,7 +53,7 @@ from a2a_firewall.detection.layer5_decision import make_decision
 
 logger = logging.getLogger(__name__)
 
-# Proof failures that no policy rule or LLM verdict may override.
+# Blocks that no policy rule or LLM verdict may override.
 _HARD_BLOCK_VIOLATIONS = frozenset(
     {
         "invalid_signature",
@@ -52,12 +61,14 @@ _HARD_BLOCK_VIOLATIONS = frozenset(
         "invalid_timestamp",
         "invalid_delegation_token",
         "delegation_token_parse_error",
+        WORKFLOW_QUARANTINED,
     }
 )
 
 # "Not fully inspected" markers. They hold a message for review but are not
 # evidence of an attack, so they are kept out of the threat-intel feed.
 _COVERAGE_GAPS = frozenset({"semantic_layer_unavailable", "partial_inspection"})
+_NOT_THREATS = _COVERAGE_GAPS | {WORKFLOW_QUARANTINED}
 
 
 def _coverage_gap(
@@ -114,6 +125,32 @@ def _blocked_without_task(
         "trace_id": trace_id,
         "evidence_id": None,
     }
+
+
+async def refuse_unknown_receiver(
+    request_data: dict[str, Any], problem: str, sender: Any, workspace: Any, db: AsyncSession
+) -> dict[str, Any]:
+    """Block a message for someone who is not an agent of the workspace.
+
+    A block, not an error: some callers let a message pass when the firewall fails. A
+    Task needs a receiver, so only telemetry records it.
+    """
+    start = time.monotonic()
+    violations = [
+        {
+            "layer": "rule",
+            "violation_type": "unknown_receiver",
+            "severity": "high",
+            "details": {"receiver": request_data["receiver_agent_id"][:100], "hint": problem},
+        }
+    ]
+    trace_id = cast(str, request_data.get("trace_id") or uuid.uuid4().hex)
+    result = _blocked_without_task(request_data, "permission_denied", violations, trace_id)
+    request_data = {**request_data, "receiver_agent_id": None}
+    await _emit_telemetry(
+        result, request_data, sender, workspace, db, start, [], violations=violations
+    )
+    return result
 
 
 async def run_inspection(
@@ -332,7 +369,10 @@ async def run_inspection(
                 expected_hash = compute_message_hash(
                     request_data.get("payload", {}),
                     str(sender.id),
-                    str(request_data.get("receiver_agent_id", "")),
+                    str(
+                        request_data.get("_signed_receiver")
+                        or request_data.get("receiver_agent_id", "")
+                    ),
                     ts,
                 )
                 if expected_hash != sender_message_hash:
@@ -418,6 +458,30 @@ async def run_inspection(
         request_data["_parent_caveats"] = parent_caveats or []
         request_data["_delegation_depth"] = delegation_depth
         request_data["_delegation_signature_valid"] = signature_valid
+
+    # ---------- Quarantined workflow ----------
+    quarantined = await find_quarantine(
+        db,
+        workspace.id,
+        root_task_id=as_uuid(request_data.get("root_task_id") or request_data.get("task_id")),
+        task_ids=(
+            as_uuid(request_data.get("task_id")),
+            as_uuid(request_data.get("parent_task_id")),
+        ),
+    )
+    if quarantined:
+        violations.append(
+            {
+                "layer": "policy",
+                "violation_type": WORKFLOW_QUARANTINED,
+                "severity": "high",
+                "details": {
+                    "root_task_id": str(quarantined),
+                    "hint": "This workflow is quarantined. Its messages are refused until "
+                    "someone releases it on the Workflows page.",
+                },
+            }
+        )
 
     hard_block_reason = next(
         (v["violation_type"] for v in violations if v["violation_type"] in _HARD_BLOCK_VIOLATIONS),
@@ -682,56 +746,55 @@ async def run_inspection(
     risk_score = min(1.0, risk_score + rule_result["risk_delta"])
     matched_rule_id = rule_result.get("matched_rule_id")
 
-    # ---------- IPS Signature Scan (new) ----------
+    # ---------- Built-in signatures and the workspace's own threat indicators ----------
     ips_mode = getattr(workspace, "ips_mode", None) or settings.IPS_DEFAULT_MODE
+    readable_payload = searchable_text(request_data["payload"])
+    ips_matches = get_engine().scan(readable_payload, ips_mode=ips_mode)
     try:
-        from a2a_firewall.detection.ips_signatures import get_engine
-
-        ips_engine = get_engine()
-        ips_matches = ips_engine.scan(payload_str, ips_mode=ips_mode)
-        for sig_match in ips_matches:
-            if sig_match["action"] != "alert":
-                violations.append(
-                    {
-                        "layer": "rule",
-                        "violation_type": f"ips_signature_{sig_match['category']}",
-                        "severity": sig_match["severity"],
-                        "details": {
-                            "signature_id": sig_match["signature_id"],
-                            "category": sig_match["category"],
-                            "description": sig_match["description"],
-                            "mitre_technique": sig_match.get("mitre_technique"),
-                            "ips_action": sig_match["action"],
-                        },
-                    }
-                )
-                sig_risk = {"critical": 0.9, "high": 0.7, "medium": 0.4, "low": 0.2}.get(
-                    sig_match["severity"], 0.3
-                )
-                risk_score = min(1.0, risk_score + sig_risk)
-
-        if ips_matches:
-            trace_events.append(
+        ips_matches += await find_indicators(db, workspace.id, request_data["payload"], ips_mode)
+    except Exception:
+        logger.exception("Checking for the threat indicators of a workspace failed")
+    for sig_match in ips_matches:
+        if sig_match["action"] != "alert":
+            violations.append(
                 {
-                    "name": "firewall.ips_signatures",
-                    "span_id": uuid.uuid4().hex,
-                    "parent_span_id": parent_span_id,
-                    "duration_ms": 0,
-                    "attributes": {
-                        "matches_count": len(ips_matches),
-                        "ips_mode": ips_mode,
-                        "signature_ids": [m["signature_id"] for m in ips_matches],
+                    "layer": "rule",
+                    "violation_type": f"ips_signature_{sig_match['category']}",
+                    "severity": sig_match["severity"],
+                    "details": {
+                        "signature_id": sig_match["signature_id"],
+                        "category": sig_match["category"],
+                        "description": sig_match["description"],
+                        "mitre_technique": sig_match.get("mitre_technique"),
+                        "ips_action": sig_match["action"],
                     },
                 }
             )
-    except Exception:
-        pass  # IPS scan failure must not block the pipeline
+            sig_risk = {"critical": 0.9, "high": 0.7, "medium": 0.4, "low": 0.2}.get(
+                sig_match["severity"], 0.3
+            )
+            risk_score = min(1.0, risk_score + sig_risk)
+
+    if ips_matches:
+        trace_events.append(
+            {
+                "name": "firewall.ips_signatures",
+                "span_id": uuid.uuid4().hex,
+                "parent_span_id": parent_span_id,
+                "duration_ms": 0,
+                "attributes": {
+                    "matches_count": len(ips_matches),
+                    "ips_mode": ips_mode,
+                    "signature_ids": [m["signature_id"] for m in ips_matches],
+                },
+            }
+        )
 
     # ---------- PII / Compliance pattern scan (new) ----------
     try:
         from a2a_firewall.detection.pii_patterns import pii_matches_to_violations, scan_all_pii
 
-        pii_matches = scan_all_pii(payload_str)
+        pii_matches = scan_all_pii(readable_payload)
         if pii_matches:
             pii_violations = pii_matches_to_violations(pii_matches)
             violations.extend(pii_violations)
@@ -794,7 +857,11 @@ async def run_inspection(
     ):
         # Child delegated task: look up the root task's declared intent
         try:
-            root_row = await db.execute(select(Task).where(Task.id == uuid.UUID(root_task_id_str)))
+            root_row = await db.execute(
+                select(Task).where(
+                    Task.id == uuid.UUID(root_task_id_str), Task.workspace_id == workspace.id
+                )
+            )
             root_task = root_row.scalar_one_or_none()
             if root_task and root_task.declared_intent:
                 declared_intent = str(root_task.declared_intent)
@@ -806,13 +873,8 @@ async def run_inspection(
     llm_client, skip_reason, _ = await get_llm_client_for_workspace(
         getattr(workspace, "id", None), db
     )
-    # If no BYOK config is found in the DB, but settings.GROQ_API_KEY is available (e.g. dev/test mode),
-    # fallback to platform Groq so tests without mock BYOK pass seamlessly.
-    if (
-        skip_reason == "no_llm_key_configured"
-        and settings.GROQ_API_KEY
-        and settings.GROQ_API_KEY != ""
-    ):
+    # A workspace without an LLM of its own uses the one of this installation, if there is one
+    if skip_reason == "no_llm_key_configured" and settings.GROQ_API_KEY:
         skip_reason = None
 
     tier = await get_workspace_tier(workspace.id, db)
@@ -936,7 +998,7 @@ async def run_inspection(
 
     result = await _save_and_return(
         decision,
-        None,
+        _reason(decision, rule_result, violations),
         request_data,
         sender,
         workspace,
@@ -967,16 +1029,9 @@ async def run_inspection(
                     f"{request_data.get('task_id')}:{request_data.get('_delegation_token_compact')}".encode()
                 ).hexdigest()
 
-            # Create SOC alert for the most severe violation
-            worst = max(
-                violations,
-                key=lambda v: {"critical": 4, "high": 3, "medium": 2, "low": 1}.get(
-                    v.get("severity", "low"), 0
-                ),
-            )
             await create_soc_alert(
                 workspace_id=workspace.id,
-                violation=worst,
+                violation=_most_severe(violations),
                 task_id=uuid.UUID(request_data["task_id"]),
                 risk_score=risk_score,
                 chain_hash=_chain_hash,
@@ -1008,11 +1063,20 @@ async def run_inspection(
                 agent_row = agent_result.scalar_one_or_none()
                 if agent_row and agent_row.status != "suspended":
                     agent_row.status = "suspended"
+                    add_audit_entry(
+                        db,
+                        workspace,
+                        "agent.suspended",
+                        "agent",
+                        sender.id,
+                        f"Suspended agent '{sender.name}' automatically: "
+                        f"{check['critical_count']} critical violations in "
+                        f"{counter.window_seconds / 60:.0f} minutes",
+                        actor=FIREWALL,
+                    )
 
                     # Create a P1 SOC alert for the auto-suspension
                     try:
-                        from a2a_firewall.db.models import SOCAlert
-
                         suspension_alert = SOCAlert(
                             workspace_id=workspace.id,
                             task_id=uuid.UUID(request_data["task_id"]),
@@ -1104,20 +1168,12 @@ async def _emit_telemetry(
     elif any(v.get("layer") == "delegation" for v in violations):
         event_type = "a2a.scope_violation"
 
-    payload_snapshot = request_data.get("payload", {})
-    if isinstance(payload_snapshot, str):
-        payload_snapshot = {"raw": payload_snapshot[:500]}
-    elif isinstance(payload_snapshot, dict):
-        payload_snapshot = {k: str(v)[:200] for k, v in list(payload_snapshot.items())[:10]}
-
     event = TelemetryRow(
         event_id=str(uuid.uuid4()),
         event_type=event_type,
         workspace_id=workspace.id,
         sender_agent_id=sender.id,
-        receiver_agent_id=uuid.UUID(
-            request_data.get("receiver_agent_id", "00000000-0000-0000-0000-000000000000")
-        ),
+        receiver_agent_id=as_uuid(request_data.get("receiver_agent_id")),
         task_type=request_data.get("task_type"),
         decision=result.get("decision"),
         risk_score=result.get("risk_score", 0.0),
@@ -1130,12 +1186,29 @@ async def _emit_telemetry(
         latency_ms=total_ms,
         groq_called=groq_result is not None,
         groq_rationale=groq_result.get("rationale") if groq_result else None,
-        payload_snapshot=payload_snapshot,
         otel_trace_id=request_data.get("trace_id"),
         otel_span_id=request_data.get("parent_span_id"),
     )
     db.add(event)
     await db.commit()
+
+
+def _most_severe(violations: list[dict[str, Any]]) -> dict[str, Any]:
+    severity = {"critical": 4, "high": 3, "medium": 2, "low": 1}
+    return max(violations, key=lambda v: severity.get(v.get("severity", "low"), 0))
+
+
+def _reason(
+    decision: str, rule_result: dict[str, Any], violations: list[dict[str, Any]]
+) -> str | None:
+    """What the sender of a message that was stopped is told, next to the violations."""
+    if decision == "allow":
+        return None
+    if rule_result.get("matched_rule_action") == decision:
+        return str(rule_result["matched_rule_reason"])
+    if decision == "review":
+        return None  # the violations say it, and a person looks at it
+    return _most_severe(violations)["violation_type"] if violations else "risk_threshold_exceeded"
 
 
 async def _save_and_return(
@@ -1321,7 +1394,7 @@ async def _save_and_return(
         evidence = None  # evidence failure must never break the decision path
 
     # ---------- STIX / TAXII Auto-Publish (if violations present) ----------
-    threats = [v for v in violations if v["violation_type"] not in _COVERAGE_GAPS]
+    threats = [v for v in violations if v["violation_type"] not in _NOT_THREATS]
     if threats and getattr(settings, "TAXII_ENABLED", True):
         try:
             from a2a_firewall.core.stix_converter import violations_to_stix_bundle
@@ -1368,78 +1441,75 @@ async def _update_workflow_state(
     workspace: Any,
     db: AsyncSession,
 ) -> None:
-    """Update the aggregate state of the workflow a task belongs to.
+    """Update the state of the workflow a task belongs to.
 
-    Recomputes the workflow graph (all tasks sharing the root id), detects
-    anomalies (circular delegation, fan-out explosion, privilege accumulation),
-    and quarantines the whole workflow if a critical anomaly is found.
+    Recomputes the workflow graph (all tasks sharing the root id) and its anomalies.
+    A new critical anomaly quarantines the workflow. One that was already there does
+    not, so a workflow that someone released stays released.
     """
-    root_task_id_str = request_data.get("root_task_id") or request_data.get("task_id")
-    if not root_task_id_str:
+    root_id = as_uuid(request_data.get("root_task_id") or request_data.get("task_id"))
+    if root_id is None:
         return
     try:
-        root_uuid = uuid.UUID(root_task_id_str)
-    except (TypeError, ValueError):
-        return
+        # In a savepoint: a failure here must not undo or break the decision
+        async with db.begin_nested():
+            nodes = await load_workflow(db, workspace.id, root_id)
+            if not nodes:
+                return
+            state = compute_workflow_state(nodes, root_task_id=str(root_id))
+            anomalies = [a.to_dict() for a in state.anomalies]
 
-    try:
-        from a2a_firewall.core.workflow_engine import (
-            compute_workflow_state,
-            node_from_task,
-            should_quarantine,
-        )
-        from a2a_firewall.db.models import Task as TaskModel
-        from a2a_firewall.db.models import WorkflowInstance
-
-        # Collect all task nodes in this workflow.
-        result = await db.execute(
-            select(TaskModel).where(
-                TaskModel.workspace_id == workspace.id,
-                TaskModel.root_task_id == root_uuid,
-            )
-        )
-        tasks = result.scalars().all()
-        if not tasks:
-            return
-        nodes = [node_from_task(t) for t in tasks]
-        state = compute_workflow_state(nodes)
-
-        # Upsert the workflow instance.
-        existing = await db.execute(
-            select(WorkflowInstance).where(
-                WorkflowInstance.workspace_id == workspace.id,
-                WorkflowInstance.root_task_id == root_uuid,
-            )
-        )
-        row = existing.scalar_one_or_none()
-        quarantine = should_quarantine(state)
-        anomalies = [a.to_dict() for a in state.anomalies]
-        if row is None:
-            db.add(
-                WorkflowInstance(
-                    workspace_id=workspace.id,
-                    root_task_id=root_uuid,
-                    node_count=state.node_count,
-                    depth=state.depth,
-                    cumulative_risk=state.cumulative_risk,
-                    cumulative_exposure=state.cumulative_exposure,
-                    distinct_agents=state.distinct_agents,
-                    anomalies=anomalies,
-                    quarantined=quarantine,
+            existing = await db.execute(
+                select(WorkflowInstance).where(
+                    WorkflowInstance.workspace_id == workspace.id,
+                    WorkflowInstance.root_task_id == root_id,
                 )
             )
-        else:
+            row = existing.scalar_one_or_none()
+            if row is None:
+                row = WorkflowInstance(
+                    workspace_id=workspace.id, root_task_id=root_id, quarantined=False, anomalies=[]
+                )
+                db.add(row)
+            critical = [
+                a for a in anomalies if a["severity"] == "critical" and a not in row.anomalies
+            ]
             row.node_count = state.node_count
             row.depth = state.depth
             row.cumulative_risk = state.cumulative_risk
             row.cumulative_exposure = state.cumulative_exposure
             row.distinct_agents = state.distinct_agents
             row.anomalies = anomalies
-            if quarantine:
+            if critical and not row.quarantined:
                 row.quarantined = True
+                found = ", ".join(sorted({a["anomaly_type"].replace("_", " ") for a in critical}))
+                add_audit_entry(
+                    db,
+                    workspace,
+                    "workflow.quarantined",
+                    "workflow",
+                    root_id,
+                    f"Quarantined a workflow of {state.node_count} tasks automatically: {found}",
+                    {"anomalies": critical},
+                    actor=FIREWALL,
+                )
+                db.add(
+                    SOCAlert(
+                        workspace_id=workspace.id,
+                        task_id=as_uuid(request_data.get("task_id")),
+                        severity="P2",
+                        status="new",
+                        title="Workflow Quarantined Automatically",
+                        description=(
+                            f"Found: {found}. Every further message in this workflow is "
+                            "blocked until someone releases it on the Workflows page."
+                        ),
+                        details={"root_task_id": str(root_id), "anomalies": critical},
+                    )
+                )
         await db.commit()
     except Exception:
-        pass  # workflow update must never break the decision response
+        logger.exception("Could not update the state of workflow %s", root_id)
 
 
 async def _rate_limit_response(

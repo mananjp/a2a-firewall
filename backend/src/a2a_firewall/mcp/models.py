@@ -69,6 +69,20 @@ class MCPToolCall:
     rpc_id: Any = None
 
 
+# In the same command, after a blank or at its beginning
+_THERE_IS = r"(?:[^\n;|&]{0,200}\s)?"
+_NOT_BELOW_THIS_FOLDER = (
+    r"[\"']?(?:~|\$|%|[a-z]:[\\/]|\\|\.\.|\*(?:\.\*)?(?:\s|$)|\.(?:[\\/]\*?)?(?:\s|$)"
+)
+# Deleting folders with all they contain, except below the current one: rm -rf dist is ordinary
+_DELETES_EVERYTHING = [
+    r"\b(?:rm|ri|rd|del|remove-item)\s+"
+    rf"(?={_THERE_IS}-(?:-recursive|[a-z]{{0,9}}r))(?={_THERE_IS}-(?:-force|[a-z]{{0,9}}f))"
+    rf"{_THERE_IS}{_NOT_BELOW_THIS_FOLDER}|/)",
+    rf"\b(?:rd|rmdir|del|erase)\s+(?={_THERE_IS}/s\b){_THERE_IS}{_NOT_BELOW_THIS_FOLDER})",
+]
+
+
 @dataclass
 class MCPPolicy:
     """Security governance policy for MCP tool and resource execution."""
@@ -85,10 +99,9 @@ class MCPPolicy:
     allowed_paths: list[str] = field(default_factory=list)  # Sandbox directories for file tools
     blocked_commands_regex: list[str] = field(
         default_factory=lambda: [
-            r"\brm\s+-rf\b",
-            r"\bcurl\b.*\|\s*(ba)?sh",
-            r"\bwget\b.*\|\s*(ba)?sh",
-            r"\bnc\s+-[e|c]\b",
+            *_DELETES_EVERYTHING,
+            r"\b(?:curl|wget)\b[^\n]{0,500}\|\s*(?:sudo\s+)?(?:ba|z|da)?sh\b",
+            r"\bnc\s+-[ec]\b",
             r"\bmkfifo\b",
             r"\b(chmod\s+777|chown\s+root)\b",
             r"\bcat\s+/etc/(shadow|passwd|sudoers)\b",
@@ -97,3 +110,4 @@ class MCPPolicy:
     )
     read_only_mode: bool = False
     scan_arguments_for_attacks: bool = True
+    redact_results: bool = False  # Blank out personal data in what tools answer

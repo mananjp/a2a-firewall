@@ -38,7 +38,7 @@
       "parameters": {
         "taskType": "llm_call",
         "receiverAgentId": "openai:gpt-4o",
-        "payloadJson": "={\n  \"prompt\": \"{{ $json.prompt }}\",\n  \"role\": \"{{ $json.system_role }}\"\n}",
+        "payloadJson": "={{ JSON.stringify({ prompt: $json.prompt, role: $json.system_role }) }}",
         "options": {
           "failMode": "closed",
           "declaredIntent": "Analyze and summarize Q3 corporate financials"
@@ -69,7 +69,7 @@
             {
               "id": "safe-dispatch",
               "name": "message",
-              "value": "Prompt verified safe by A2A Firewall (Risk: {{ $json._a2aFirewall.riskScore }}). Forwarding to LLM provider.",
+              "value": "=Prompt verified safe by A2A Firewall (Risk: {{ $json._a2aFirewall.riskScore }}). Forwarding to LLM provider.",
               "type": "string"
             }
           ]
@@ -94,7 +94,7 @@
             {
               "id": "block-reason",
               "name": "reason",
-              "value": "Threat intercepted by A2A Firewall. Violations: {{ $json._a2aFirewall.violations }}",
+              "value": "=Threat intercepted by A2A Firewall. Violations: {{ $json._a2aFirewall.violations }}",
               "type": "string"
             },
             {

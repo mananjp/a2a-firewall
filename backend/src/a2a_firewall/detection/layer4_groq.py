@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from a2a_firewall.core.byok_crypto import decrypt_api_key
 from a2a_firewall.core.config import settings
+from a2a_firewall.core.network_security import outbound_transport
 from a2a_firewall.core.provider_adapters import (
     DEFAULT_MODEL,
     ProviderAdapter,
@@ -107,6 +108,7 @@ async def get_llm_client_for_workspace(
         model=llm_config.model,
         base_url=llm_config.base_url or "",
         timeout_seconds=llm_config.timeout_seconds,
+        transport=outbound_transport(),
     )
     adapter = build_adapter(provider, provider_config)
     return adapter, None, llm_config

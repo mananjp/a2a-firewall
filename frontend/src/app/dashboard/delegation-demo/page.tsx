@@ -3,7 +3,7 @@
 import { useState, useEffect } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { auth, demo, getApiKey, setApiKey, tasks, ApiError } from "@/lib/api";
+import { auth, demo, getApiKey, getSessionToken, tasks, ApiError } from "@/lib/api";
 import type { DelegationDemoResponse } from "@/lib/api";
 import type { TraceEvent } from "@/lib/types";
 import { PageHeader } from "@/components/layout/page-header";
@@ -77,7 +77,7 @@ export default function DelegationDemoPage() {
   const [history, setHistory] = useState<RunResult[]>([]);
 
   useEffect(() => {
-    const key = getApiKey();
+    const key = getApiKey() ?? getSessionToken();
     setHasApiKey(Boolean(key));
     demo.delegationBootstrap().then((res) => {
       if (res.scenarios?.length) setScenarios(res.scenarios);
@@ -88,8 +88,7 @@ export default function DelegationDemoPage() {
     setRunning(true);
     setError(null);
     try {
-      const res = await auth.login("admin@a2afirewall.dev");
-      setApiKey(res.api_key);
+      await auth.login("admin@a2afirewall.dev");
       setHasApiKey(true);
       toast({
         title: "Workspace Connected",

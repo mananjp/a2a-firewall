@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import uuid
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -10,7 +11,9 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from a2a_firewall.api.deps import get_current_workspace
+from a2a_firewall.core.audit_logger import add_audit_entry
 from a2a_firewall.core.delegation import (
+    DelegationToken,
     attenuate_token,
     check_capability,
     mint_token,
@@ -24,7 +27,7 @@ router = APIRouter()
 
 
 class MintTokenRequest(BaseModel):
-    agent_id: str
+    agent_id: uuid.UUID
     initial_caveats: list[str] | None = None
 
 
@@ -69,6 +72,13 @@ class DelegationChainResponse(BaseModel):
     chain: list[dict[str, Any]]
 
 
+def _read_token(compact: str) -> DelegationToken:
+    try:
+        return token_from_compact(compact)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+
+
 @router.post("/mint", response_model=MintTokenResponse)
 async def mint_delegation_token(
     body: MintTokenRequest,
@@ -94,7 +104,20 @@ async def mint_delegation_token(
     root_key = derive_workspace_signing_seed(str(workspace.id))
 
     initial = body.initial_caveats or [f"workspace_id={workspace.id}"]
-    token = mint_token(root_key, str(workspace.id), body.agent_id, initial)
+    try:
+        token = mint_token(root_key, str(workspace.id), str(agent.id), initial)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    add_audit_entry(
+        db,
+        workspace,
+        "delegation.token_minted",
+        "agent",
+        agent.id,
+        f"Issued a delegation token to agent '{agent.name}'",
+        {"limits": initial},
+    )
+    await db.commit()
 
     return MintTokenResponse(
         token=token.to_dict(),
@@ -116,7 +139,7 @@ async def attenuate_delegation_token(
 
     root_key = derive_workspace_signing_seed(str(workspace.id))
 
-    parent_token = token_from_compact(body.token_compact)
+    parent_token = _read_token(body.token_compact)
 
     # Verify parent token first
     verification = verify_token(parent_token, root_key)
@@ -144,7 +167,7 @@ async def verify_delegation_token(
 
     root_key = derive_workspace_signing_seed(str(workspace.id))
 
-    token = token_from_compact(body.token_compact)
+    token = _read_token(body.token_compact)
     result = verify_token(token, root_key)
 
     return VerifyTokenResponse(
@@ -165,7 +188,7 @@ async def check_token_capability(
 
     root_key = derive_workspace_signing_seed(str(workspace.id))
 
-    token = token_from_compact(body.token_compact)
+    token = _read_token(body.token_compact)
     result = verify_token(token, root_key)
     if not result.valid:
         raise HTTPException(status_code=403, detail=f"Invalid token: {result.reason}")
@@ -180,7 +203,7 @@ async def check_token_capability(
 
 @router.get("/chain/{task_id}", response_model=DelegationChainResponse)
 async def get_delegation_chain(
-    task_id: str,
+    task_id: uuid.UUID,
     workspace: Workspace = Depends(get_current_workspace),
     db: AsyncSession = Depends(get_db),
 ) -> DelegationChainResponse:
@@ -201,7 +224,7 @@ async def get_delegation_chain(
     rows = result.scalars().all()
 
     return DelegationChainResponse(
-        task_id=task_id,
+        task_id=str(task_id),
         chain=[
             {
                 "depth": r.delegation_depth,

@@ -12,6 +12,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from a2a_firewall.api.deps import get_current_workspace
+from a2a_firewall.core.audit_logger import add_audit_entry
 from a2a_firewall.db.database import get_db
 from a2a_firewall.db.models import PolicyRule, SOCAlert, Violation, Workspace
 from a2a_firewall.detection.compliance_packs import (
@@ -67,7 +68,18 @@ async def apply_framework(
             400,
             f"Unknown framework: {body.framework}. Available: {', '.join(COMPLIANCE_PACKS.keys())}",
         )
-    return await apply_compliance_pack(ws.id, body.framework, db)
+    result = await apply_compliance_pack(ws.id, body.framework, db)
+    add_audit_entry(
+        db,
+        ws,
+        "compliance.pack_installed",
+        "compliance_pack",
+        body.framework,
+        f"Installed the {body.framework} rules ({result['installed']} new)",
+        result,
+    )
+    await db.commit()
+    return result
 
 
 class FrameworkRemoveRequest(BaseModel):
@@ -81,7 +93,18 @@ async def remove_framework(
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     """Remove a compliance rule pack from the workspace."""
-    return await remove_compliance_pack(ws.id, body.framework, db)
+    result = await remove_compliance_pack(ws.id, body.framework, db)
+    add_audit_entry(
+        db,
+        ws,
+        "compliance.pack_removed",
+        "compliance_pack",
+        body.framework,
+        f"Removed the {body.framework} rules ({result['removed']})",
+        result,
+    )
+    await db.commit()
+    return result
 
 
 @router.get("/suggest")
@@ -109,6 +132,7 @@ async def list_compliance_rules(
     query = select(PolicyRule).where(
         PolicyRule.workspace_id == ws.id,
         PolicyRule.framework_tag.isnot(None),
+        PolicyRule.is_active.is_(True),
     )
     if framework:
         query = query.where(PolicyRule.framework_tag == framework)
@@ -309,7 +333,9 @@ async def export_compliance_bundle(
     from a2a_firewall.db.models import AuditLog
 
     # 1. Rules
-    rules_res = await db.execute(select(PolicyRule).where(PolicyRule.workspace_id == ws.id))
+    rules_res = await db.execute(
+        select(PolicyRule).where(PolicyRule.workspace_id == ws.id, PolicyRule.is_active.is_(True))
+    )
     rules = rules_res.scalars().all()
 
     # 2. Violations
@@ -362,7 +388,12 @@ def _framework_rule_types(framework: str) -> set[str]:
             "high_value_transaction",
             "suspicious_beneficiary",
         },
-        "DPDP": {"pii_exposure_aadhaar", "pii_exposure_email", "pii_exposure_phone"},
+        "DPDP": {
+            "pii_exposure_aadhaar",
+            "pii_exposure_indian_pan",
+            "pii_exposure_email",
+            "pii_exposure_phone",
+        },
         "HIPAA": {
             "pii_exposure_ssn",
             "pii_exposure_medical_record_number",

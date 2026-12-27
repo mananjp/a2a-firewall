@@ -1,10 +1,18 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { clearAuth, getApiKey, getSessionToken, setApiKey as storeKey } from "@/lib/api";
+import {
+  clearAuth,
+  getActiveWorkspace,
+  getApiKey,
+  getSessionToken,
+  setApiKey as storeKey,
+} from "@/lib/api";
 
 export function useApiKey(): {
   apiKey: string | null;
+  /** The key of the workspace on screen. Null for members, who never receive it. */
+  workspaceKey: string | null;
   sessionToken: string | null;
   setKey: (key: string) => void;
   clear: () => void;
@@ -44,6 +52,7 @@ export function useApiKey(): {
   }, []);
 
   // Return apiKey or sessionToken as fallback so any auth check succeeds
-  return { apiKey: apiKey || sessionToken, sessionToken, setKey, clear };
+  const workspaceKey = getActiveWorkspace() ? null : apiKey;
+  return { apiKey: apiKey || sessionToken, workspaceKey, sessionToken, setKey, clear };
 }
 

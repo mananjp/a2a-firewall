@@ -7,12 +7,13 @@ from datetime import UTC, datetime
 from typing import Any
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from fastapi import APIRouter, Depends, Header, HTTPException
+from pydantic import BaseModel, field_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from a2a_firewall.api.deps import get_current_agent, get_current_workspace
+from a2a_firewall.core.audit_logger import add_audit_entry
 from a2a_firewall.core.config import settings
 from a2a_firewall.core.delegation import generate_root_key
 from a2a_firewall.core.identity import (
@@ -23,6 +24,7 @@ from a2a_firewall.core.identity import (
     verify_card,
 )
 from a2a_firewall.core.security import derive_workspace_signing_seed, hash_api_key
+from a2a_firewall.core.workflow_quarantine import as_uuid
 from a2a_firewall.db.database import get_db
 from a2a_firewall.db.models import Agent, AgentIdentity, Workspace, WorkspaceIdentity
 
@@ -54,6 +56,12 @@ def _workspace_root_private_key(workspace_id: Any) -> Ed25519PrivateKey:
 
 class RegisterIdentityRequest(BaseModel):
     public_key: str  # hex-encoded Ed25519 public key (agent already generated keypair)
+
+    @field_validator("public_key")
+    @classmethod
+    def validate_public_key(cls, v: str) -> str:
+        parse_public_key(v)  # raises ValueError; a wrong key could not be replaced
+        return v
 
 
 class RegisterIdentityResponse(BaseModel):
@@ -89,9 +97,17 @@ class WorkspaceIdentityResponse(BaseModel):
 async def register_agent_identity(
     body: RegisterIdentityRequest,
     agent: Agent = Depends(get_current_agent),
+    authorization: str = Header(...),
     db: AsyncSession = Depends(get_db),
 ) -> RegisterIdentityResponse:
-    """Register an agent's Ed25519 public key and get a signed agent card."""
+    """Register an agent's Ed25519 public key and get a signed agent card.
+
+    Only the agent itself can do this, with its own API key: a registered key cannot be replaced.
+    """
+    if hash_api_key(authorization.removeprefix("Bearer ").strip()) != agent.api_key_hash:
+        raise HTTPException(
+            status_code=403, detail="An agent registers its identity with its own API key"
+        )
     ws_result = await db.execute(select(Workspace).where(Workspace.id == agent.workspace_id))
     workspace = ws_result.scalar_one()
 
@@ -143,6 +159,15 @@ async def register_agent_identity(
         card_expires_at=datetime.fromtimestamp(card.expires_at, tz=UTC),
     )
     db.add(identity)
+    add_audit_entry(
+        db,
+        workspace,
+        "agent.identity_registered",
+        "agent",
+        agent.id,
+        f"Registered the public signing key of agent '{agent.name}'",
+        {"public_key": body.public_key},
+    )
     await db.commit()
 
     return RegisterIdentityResponse(
@@ -161,7 +186,7 @@ async def verify_agent_card(
 ) -> VerifyCardResponse:
     """Verify an agent card's signature against the workspace root key."""
     # Get the agent to find workspace
-    agent_result = await db.execute(select(Agent).where(Agent.id == body.agent_id))
+    agent_result = await db.execute(select(Agent).where(Agent.id == as_uuid(body.agent_id)))
     agent = agent_result.scalar_one_or_none()
     if not agent:
         return VerifyCardResponse(valid=False, reason="agent_not_found")
@@ -174,33 +199,26 @@ async def verify_agent_card(
     if not ws_identity:
         return VerifyCardResponse(valid=False, reason="workspace_identity_not_found")
 
-    # Reconstruct card
-    card_data = body.card.copy()
-    card = AgentCard(**{k: v for k, v in card_data.items() if k in AgentCard.__dataclass_fields__})
-
     root_pub = parse_public_key(str(ws_identity.root_public_key))
-    valid = verify_card(card, root_pub)
-
-    return VerifyCardResponse(
-        valid=valid,
-        reason="valid" if valid else "invalid_signature_or_expired",
-        agent_id=body.agent_id,
-    )
+    try:
+        card = AgentCard(
+            **{k: v for k, v in body.card.items() if k in AgentCard.__dataclass_fields__}
+        )
+        valid = verify_card(card, root_pub)
+    except TypeError:
+        return VerifyCardResponse(valid=False, reason="malformed_card", agent_id=body.agent_id)
+    reason = "valid" if valid else "invalid_signature_or_expired"
+    if valid and card.agent_id != str(agent.id):
+        valid, reason = False, "card_of_another_agent"
+    return VerifyCardResponse(valid=valid, reason=reason, agent_id=body.agent_id)
 
 
 @router.get("/workspace-identity", response_model=WorkspaceIdentityResponse)
 async def get_workspace_identity(
     workspace: Workspace = Depends(get_current_workspace),
-    db: AsyncSession = Depends(get_db),
 ) -> WorkspaceIdentityResponse:
-    """Get the workspace's root public key for verifying agent cards."""
-    result = await db.execute(
-        select(WorkspaceIdentity).where(WorkspaceIdentity.workspace_id == workspace.id)
-    )
-    identity = result.scalar_one_or_none()
-    if not identity:
-        raise HTTPException(status_code=404, detail="Workspace identity not initialized")
+    """Get the workspace's root public key for verifying agent cards and evidence."""
+    root_key = _workspace_root_private_key(workspace.id).public_key()
     return WorkspaceIdentityResponse(
-        workspace_id=str(workspace.id),
-        root_public_key=identity.root_public_key,
+        workspace_id=str(workspace.id), root_public_key=public_key_to_hex(root_key)
     )

@@ -7,55 +7,49 @@ import { Header } from "@/components/layout/header";
 import { Card, CardHeader, CardTitle, CardContent } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import {
-  ScrollText,
-  ShieldCheck,
-  ShieldAlert,
-  Download,
-  CheckCircle2,
-  TrendingUp,
-  AlertTriangle,
-  FileSpreadsheet,
-  Layers,
-  Sparkles,
-} from "lucide-react";
+import { LoadError } from "@/components/ui/load-error";
+import { useToast } from "@/components/ui/toast";
+import { ScrollText, ShieldCheck, Download, Layers } from "lucide-react";
 
 const FRAMEWORK_LABELS: Record<string, { name: string; flag: string; desc: string }> = {
-  RBI: { name: "Reserve Bank of India", flag: "🇮🇳", desc: "Cyber security controls, PAN/Card masking & fraud detection." },
-  DPDP: { name: "Digital Personal Data Protection", flag: "🇮🇳", desc: "Aadhaar, email, and phone privacy protections." },
-  HIPAA: { name: "Health Insurance Portability", flag: "🇺🇸", desc: "Medical records, ICD-10 and SSN health privacy." },
-  "PCI-DSS": { name: "Payment Card Industry DSS", flag: "💳", desc: "Cardholder data protection and IBAN transmission controls." },
-  GDPR: { name: "General Data Protection Reg.", flag: "🇪🇺", desc: "EU data privacy, personal identifiability and consent controls." },
-  CCPA: { name: "California Consumer Privacy", flag: "🇺🇸", desc: "California consumer data safeguards and PII controls." },
+  RBI: { name: "Reserve Bank of India", flag: "🇮🇳", desc: "Blocks PAN and card numbers, holds transfers above ₹50,000 to another country for review." },
+  DPDP: { name: "Digital Personal Data Protection", flag: "🇮🇳", desc: "Blocks Aadhaar numbers, holds PAN, email addresses and phone numbers for review." },
+  HIPAA: { name: "Health Insurance Portability", flag: "🇺🇸", desc: "Blocks medical record numbers and SSNs, holds ICD-10 diagnosis codes for review." },
+  "PCI-DSS": { name: "Payment Card Industry DSS", flag: "💳", desc: "Blocks card numbers and IBANs." },
+  GDPR: { name: "General Data Protection Reg.", flag: "🇪🇺", desc: "Blocks IBANs, holds email addresses and phone numbers for review." },
+  CCPA: { name: "California Consumer Privacy", flag: "🇺🇸", desc: "Blocks SSNs, holds email addresses and phone numbers for review." },
 };
 
 export default function CompliancePage() {
+  const { toast } = useToast();
   const [available, setAvailable] = useState<Record<string, { rules_count: number; rule_names: string[] }>>({});
   const [installed, setInstalled] = useState<ComplianceFramework[]>([]);
   const [rules, setRules] = useState<ComplianceRule[]>([]);
   const [posture, setPosture] = useState<any>(null);
-  const [timeline, setTimeline] = useState<Array<{ date: string; blocked: number; critical: number }>>([]);
   const [selectedFramework, setSelectedFramework] = useState<string | null>(null);
   const [report, setReport] = useState<ComplianceReport | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<Error | null>(null);
   const [actionLoading, setActionLoading] = useState<string | null>(null);
+
+  const failed = (title: string, e: unknown) =>
+    toast({ title, description: e instanceof Error ? e.message : undefined, variant: "error" });
 
   const loadData = useCallback(async () => {
     try {
-      const [avail, inst, rls, post, time] = await Promise.all([
+      const [avail, inst, rls, post] = await Promise.all([
         compliance.frameworks(),
         compliance.installed(),
         compliance.rules(),
         complianceExtended.posture().catch(() => null),
-        complianceExtended.timeline(14).catch(() => []),
       ]);
       setAvailable(avail.frameworks);
       setInstalled(inst);
       setRules(rls);
       setPosture(post);
-      setTimeline(time);
+      setLoadError(null);
     } catch (e) {
-      console.error("Compliance load error", e);
+      setLoadError(e instanceof Error ? e : new Error("Unknown error"));
     } finally {
       setLoading(false);
     }
@@ -71,7 +65,7 @@ export default function CompliancePage() {
       await compliance.apply(framework);
       await loadData();
     } catch (e) {
-      console.error("Apply error", e);
+      failed(`The ${framework} pack was not installed`, e);
     } finally {
       setActionLoading(null);
     }
@@ -83,7 +77,7 @@ export default function CompliancePage() {
       await compliance.remove(framework);
       await loadData();
     } catch (e) {
-      console.error("Remove error", e);
+      failed(`The ${framework} pack was not removed`, e);
     } finally {
       setActionLoading(null);
     }
@@ -95,7 +89,7 @@ export default function CompliancePage() {
       const r = await compliance.report(framework);
       setReport(r);
     } catch (e) {
-      console.error("Report error", e);
+      failed("Couldn't load the report", e);
     }
   }
 
@@ -109,7 +103,7 @@ export default function CompliancePage() {
       a.download = `Compliance_Evidence_Bundle_${framework}.json`;
       a.click();
     } catch (e) {
-      alert("Failed to export compliance evidence bundle");
+      failed("Couldn't export the evidence", e);
     }
   }
 
@@ -126,19 +120,23 @@ export default function CompliancePage() {
   return (
     <div className="space-y-6">
       <Header
-        title="Continuous Compliance &amp; Regulatory Observability"
-        description="Automate regulatory framework guardrails, real-time posture scoring (RBI, DPDP, HIPAA, PCI-DSS, GDPR, CCPA), and one-click evidence bundle generation."
+        title="Compliance Rule Packs"
+        description="Rules for personal and payment data that regulations ask you to protect (RBI, DPDP, HIPAA, PCI-DSS, GDPR, CCPA). A pack checks the messages of your agents. It doesn't make a company compliant on its own."
         action={
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() => handleDownloadEvidenceBundle("RBI")}
-            className="flex items-center gap-1.5 font-mono text-xs"
-          >
-            <Download size={14} /> Export RBI Audit Package
-          </Button>
+          installed.length > 0 && (
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => installed.forEach((pack) => handleDownloadEvidenceBundle(pack.framework))}
+              className="flex items-center gap-1.5 font-mono text-xs"
+            >
+              <Download size={14} /> Export Audit Package
+            </Button>
+          )
         }
       />
+
+      <LoadError error={loadError} />
 
       {/* Top Posture Overview Cards */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
@@ -153,7 +151,7 @@ export default function CompliancePage() {
                 {posture?.overall_compliance_score || 100}%
               </div>
               <p className="mt-1 text-xs text-ink-muted">
-                Passing {installed.length} active regulatory rule packs.
+                Average of {installed.length} installed packs. Every unresolved finding costs a pack 5 points.
               </p>
             </div>
           </CardContent>
@@ -170,7 +168,7 @@ export default function CompliancePage() {
                 {rules.length}
               </div>
               <p className="mt-1 text-xs text-ink-muted">
-                Pre-configured zero-trust policy predicates.
+                From the installed packs.
               </p>
             </div>
           </CardContent>
@@ -179,15 +177,15 @@ export default function CompliancePage() {
         <Card className="material-base">
           <CardContent className="p-5">
             <div className="flex items-center justify-between">
-              <span className="text-xs font-medium text-ink-muted">Automated Evidence Generation</span>
-              <Sparkles size={16} className="text-indigo-400" />
+              <span className="text-xs font-medium text-ink-muted">Evidence Export</span>
+              <Download size={16} className="text-indigo-400" />
             </div>
             <div className="mt-3">
               <div className="text-sm font-semibold text-ink-primary">
-                Audit-Ready JSON / CSV Exports
+                JSON Download
               </div>
               <p className="mt-1 text-xs text-ink-muted">
-                Cryptographically bound traces and lineage chains for external regulators.
+                Active rules, up to 100 findings and up to 100 audit log entries.
               </p>
             </div>
           </CardContent>
@@ -222,7 +220,7 @@ export default function CompliancePage() {
                   </div>
                   {isInstalled ? (
                     <Badge variant="success" className="text-[10px] uppercase font-mono">
-                      {fwPosture ? `${fwPosture.score}% PASS` : "ACTIVE"}
+                      {fwPosture ? `${fwPosture.score}%` : "ACTIVE"}
                     </Badge>
                   ) : (
                     <Badge variant="outline" className="text-[10px] uppercase font-mono">
@@ -317,13 +315,13 @@ export default function CompliancePage() {
               <div className="text-2xl font-bold font-mono text-ink-primary">
                 {report.summary.total_framework_violations}
               </div>
-              <div className="text-xs text-ink-muted">Framework Violations Blocked</div>
+              <div className="text-xs text-ink-muted">Findings for This Framework</div>
             </div>
             <div className="rounded-xl bg-surface-elevated p-4 text-center border border-hairline">
-              <div className="text-2xl font-bold font-mono text-emerald-400 capitalize">
-                {report.compliance_status}
+              <div className="text-2xl font-bold font-mono text-ink-primary">
+                {report.summary.total_framework_violations === 0 ? "Nothing" : "To Review"}
               </div>
-              <div className="text-xs text-ink-muted">Compliance Status</div>
+              <div className="text-xs text-ink-muted">Status</div>
             </div>
             <div className="rounded-xl bg-surface-elevated p-4 text-center border border-hairline">
               <div className="text-2xl font-bold font-mono text-ink-primary">

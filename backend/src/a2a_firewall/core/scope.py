@@ -16,6 +16,7 @@ Capability string format mirrors the existing delegation caveat format
     "max_depth=2"               numeric upper bound
     "resource_type=filesystem"  equality caveat
     "action=read"               equality caveat
+    "receiver=<agent id>"       equality caveat
 """
 
 from __future__ import annotations
@@ -61,6 +62,23 @@ def parse_requested_scope(request_data: dict[str, Any]) -> set[str]:
     return scope
 
 
+def parse_requested_limits(
+    request_data: dict[str, Any], parent_caveats: list[str] | None
+) -> set[str]:
+    """What a request needs from limits that a token may have, but does not have to.
+
+    Without them, a token can be used for any receiver and at any depth.
+    """
+    limits = _parse_caveats(parent_caveats or [])
+    needed: set[str] = set()
+    if "max_depth" in limits:
+        needed.add(f"max_depth={request_data.get('depth') or 0}")
+    # The receiver may be limited by id, or by the name that the request uses for it
+    if "receiver" in limits and limits["receiver"] != request_data.get("_signed_receiver"):
+        needed.add(f"receiver={request_data.get('receiver_agent_id')}")
+    return needed
+
+
 def is_subset(child: set[str], parent_caveats: list[str] | None) -> bool:
     """Return True iff every entry in ``child`` is covered by ``parent_caveats``.
 
@@ -94,8 +112,8 @@ def is_subset(child: set[str], parent_caveats: list[str] | None) -> bool:
                 child_num = float(child_value)
             except ValueError:
                 return False
-            if child_num > parent_num + 1e-9:
-                return False  # widening
+            if not child_num <= parent_num + 1e-9:
+                return False  # widening, or not a number
         else:
             if child_value != parent_value:
                 return False  # equality mismatch

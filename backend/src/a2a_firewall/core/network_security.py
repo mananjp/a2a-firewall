@@ -2,18 +2,28 @@
 
 Evaluates client IPs against configured CIDR allowlists, inspects network boundaries,
 and extracts authentic client IPs across reverse proxies and cloud gateways.
+
+Also decides which addresses the server may contact for a customer: LLM providers,
+threat feeds and callbacks must not lead to the network the server itself runs in.
 """
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import functools
 import ipaddress
 import logging
 import socket
+import ssl
 import urllib.parse
 import uuid
+from collections.abc import Iterable
 from datetime import UTC, datetime
 from typing import Any
 
+import httpcore
+import httpx
 from fastapi import Request
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -62,122 +72,142 @@ def ip_in_network(ip_str: str, cidr_or_ip: str) -> bool:
         return False
 
 
-def validate_callback_url(url: str | None) -> tuple[bool, str | None]:
-    """Validate webhook / review callback URLs to prevent Server-Side Request Forgery (SSRF).
+# Names that lead inside even if they are never looked up
+_INTERNAL_HOSTS = frozenset({"localhost", "metadata", "instance-data"})
+_INTERNAL_DOMAINS = (
+    ".localhost",
+    ".local",
+    ".internal",
+    ".lan",
+    ".home.arpa",
+    ".localdomain",
+)
+# Public by themselves, but they carry an IPv4 address that may not be
+_IPV4_INSIDE = tuple(ipaddress.ip_network(n) for n in ("64:ff9b::/96", "2002::/16"))
 
-    Enforces:
-    - HTTPS scheme required (HTTP permitted only when settings.DEBUG is True).
-    - Rejects credentials in URL (userinfo / @).
-    - Rejects localhost, loopback, private RFC-1918, link-local RFC-3927, and cloud metadata endpoints.
-    - Resolves hostnames to verify target IP is not private/loopback/link-local.
-    - Matches optional REVIEW_CALLBACK_ALLOWLIST if configured.
 
-    Returns (is_valid, rejection_reason).
+def is_public_address(address: str) -> bool:
+    """Whether an IP address is on the public internet. ValueError if it is not one."""
+    ip = ipaddress.ip_address(address)
+    return ip.is_global and not ip.is_multicast and not any(ip in net for net in _IPV4_INSIDE)
+
+
+def validate_outbound_url(url: str | None) -> tuple[bool, str | None]:
+    """Whether a URL that a customer configured may be contacted: (is_valid, reason).
+
+    It has to be https, without credentials, and must not name an internal host. Where
+    a public-looking name really leads is checked when connecting, by
+    ``outbound_transport``.
     """
     if not url or not isinstance(url, str):
-        return False, "Callback URL is empty or invalid"
-
+        return False, "The URL is empty"
     clean_url = url.strip()
     if len(clean_url) > 2048:
-        return False, "Callback URL exceeds maximum length of 2048 characters"
-
+        return False, "The URL is longer than 2048 characters"
     try:
         parsed = urllib.parse.urlsplit(clean_url)
-    except Exception as exc:
-        return False, f"Callback URL parsing failed: {exc}"
+        port = parsed.port
+    except ValueError as exc:
+        return False, f"The URL is not valid: {exc}"
 
-    # 1. Scheme check (must be https, unless in debug mode)
-    allowed_schemes = ("https", "http") if settings.DEBUG else ("https",)
-    if not parsed.scheme or parsed.scheme.lower() not in allowed_schemes:
-        return False, f"Scheme '{parsed.scheme}' not allowed (must be https)"
-
-    # 2. Rejects userinfo / credentials
-    if parsed.username or parsed.password or "@" in (parsed.netloc or ""):
-        return False, "Callback URL must not contain user credentials"
-
-    # 3. Hostname presence
-    hostname = (parsed.hostname or "").strip().lower()
-    if not hostname:
-        return False, "Callback URL missing host"
-
-    # 4. Port check (must be standard HTTP/HTTPS or valid port)
-    if parsed.port is not None and (parsed.port < 1 or parsed.port > 65535):
-        return False, "Callback URL port is out of range"
-
-    # 5. Denied internal hostnames and suffixes
-    denied_hosts = {
-        "localhost",
-        "127.0.0.1",
-        "0.0.0.0",
-        "::1",
-        "metadata.google.internal",
-        "metadata",
-        "instance-data",
-    }
-    if hostname in denied_hosts:
-        return False, f"Callback host '{hostname}' is not permitted"
-
-    denied_suffixes = (
-        ".localhost",
-        ".local",
-        ".internal",
-        ".lan",
-        ".home.arpa",
-        ".localdomain",
+    allowed_schemes = (
+        ("https", "http") if settings.DEBUG or settings.ALLOW_PRIVATE_URLS else ("https",)
     )
-    if any(hostname.endswith(sfx) for sfx in denied_suffixes):
-        return False, f"Callback host domain '{hostname}' is not permitted"
+    if parsed.scheme.lower() not in allowed_schemes:
+        return False, "The URL has to start with https://"
+    if "@" in parsed.netloc:
+        return False, "The URL must not contain a user name or password"
+    hostname = (parsed.hostname or "").rstrip(".").lower()
+    if not hostname or port == 0:
+        return False, "The URL has no valid host and port"
 
-    # 6. Raw IP literal check
-    try:
-        ip = ipaddress.ip_address(hostname)
-        if (
-            ip.is_private
-            or ip.is_loopback
-            or ip.is_link_local
-            or ip.is_reserved
-            or ip.is_multicast
-            or ip.is_unspecified
-        ):
-            return False, f"Private or local IP address '{hostname}' is not permitted"
-    except ValueError:
-        # Hostname is a domain name, not an IP literal
-        pass
-
-    # 7. DNS resolution check (prevent DNS rebinding & internal domains)
-    try:
-        addr_info = socket.getaddrinfo(hostname, None)
-        for item in addr_info:
-            sockaddr = item[4]
-            resolved_ip_str = sockaddr[0]
-            try:
-                resolved_ip = ipaddress.ip_address(resolved_ip_str)
-                if (
-                    resolved_ip.is_private
-                    or resolved_ip.is_loopback
-                    or resolved_ip.is_link_local
-                    or resolved_ip.is_reserved
-                    or resolved_ip.is_multicast
-                    or resolved_ip.is_unspecified
-                ):
-                    return False, f"Callback host resolves to private/internal IP {resolved_ip_str}"
-            except ValueError:
-                continue
-    except socket.gaierror:
-        # Unresolvable in offline test environment or nonexistent domain
-        pass
-
-    # 8. Domain allowlist check (if configured in settings)
-    allowlist_str = getattr(settings, "REVIEW_CALLBACK_ALLOWLIST", "").strip()
-    if allowlist_str:
-        allowed_entries = [e.strip().lower() for e in allowlist_str.split(",") if e.strip()]
-        matched = any(
-            hostname == entry or hostname.endswith(f".{entry}") for entry in allowed_entries
-        )
-        if not matched:
-            return False, f"Callback host '{hostname}' is not in the allowed domains list"
-
+    if settings.ALLOW_PRIVATE_URLS:
+        return True, None
+    internal = hostname in _INTERNAL_HOSTS or hostname.endswith(_INTERNAL_DOMAINS)
+    with contextlib.suppress(ValueError):  # a name, not an address
+        internal = internal or not is_public_address(hostname)
+    if internal:
+        return False, f"'{hostname}' is not a public address"
     return True, None
+
+
+def validate_callback_url(url: str | None) -> tuple[bool, str | None]:
+    """The same for review callbacks, which REVIEW_CALLBACK_ALLOWLIST can restrict further."""
+    is_valid, reason = validate_outbound_url(url)
+    allowed_entries = [
+        entry.strip().lower()
+        for entry in settings.REVIEW_CALLBACK_ALLOWLIST.split(",")
+        if entry.strip()
+    ]
+    if not is_valid or not allowed_entries:
+        return is_valid, reason
+    hostname = (urllib.parse.urlsplit(str(url).strip()).hostname or "").rstrip(".").lower()
+    if any(hostname == entry or hostname.endswith(f".{entry}") for entry in allowed_entries):
+        return True, None
+    return False, f"'{hostname}' is not in the allowed domains list"
+
+
+class _PublicAddressesOnly(httpcore.AsyncNetworkBackend):
+    """Opens connections to public addresses only.
+
+    A name can lead to an internal address, and can change after it was checked. So the
+    address is checked here, and exactly that address is connected to.
+    """
+
+    def __init__(self) -> None:
+        self._backend = httpcore.AnyIOBackend()
+
+    async def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,  # noqa: ASYNC109 - given by httpcore
+        local_address: str | None = None,
+        socket_options: Iterable[httpcore.SOCKET_OPTION] | None = None,
+    ) -> httpcore.AsyncNetworkStream:
+        loop = asyncio.get_running_loop()
+        try:
+            async with asyncio.timeout(timeout):
+                found = await loop.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except (OSError, UnicodeError) as exc:  # TimeoutError is an OSError
+            raise httpcore.ConnectError(f"Could not find {host}") from exc
+        addresses = list(dict.fromkeys(str(info[4][0]) for info in found))
+        if not all(is_public_address(address) for address in addresses):
+            raise httpcore.ConnectError(f"{host} is not a public address")
+        problem: Exception = httpcore.ConnectError(f"Could not find {host}")
+        for address in addresses[:3]:
+            try:
+                return await self._backend.connect_tcp(
+                    address, port, timeout, local_address, socket_options
+                )
+            except (httpcore.ConnectError, httpcore.ConnectTimeout) as exc:
+                problem = exc
+        raise problem
+
+    async def connect_unix_socket(self, *args: Any, **kwargs: Any) -> httpcore.AsyncNetworkStream:
+        raise httpcore.ConnectError("Not a public address")
+
+    async def sleep(self, seconds: float) -> None:
+        await self._backend.sleep(seconds)
+
+
+@functools.cache
+def _ssl_context() -> ssl.SSLContext:
+    return httpx.create_ssl_context()
+
+
+def outbound_transport() -> httpx.AsyncHTTPTransport | None:
+    """For ``httpx.AsyncClient(transport=...)`` when a customer chose the address.
+
+    None, which is httpx's own, where ALLOW_PRIVATE_URLS allows every address.
+    """
+    if settings.ALLOW_PRIVATE_URLS:
+        return None
+    transport = httpx.AsyncHTTPTransport(verify=_ssl_context())
+    transport._pool = httpcore.AsyncConnectionPool(
+        ssl_context=_ssl_context(), network_backend=_PublicAddressesOnly()
+    )
+    return transport
 
 
 async def check_ip_allowlist(

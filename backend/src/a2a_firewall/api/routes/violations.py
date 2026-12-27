@@ -10,6 +10,8 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from a2a_firewall.api.deps import get_current_workspace
+from a2a_firewall.core.actor import get_actor
+from a2a_firewall.core.audit_logger import add_audit_entry
 from a2a_firewall.db.database import get_db
 from a2a_firewall.db.models import Violation, Workspace
 
@@ -48,21 +50,28 @@ class ResolveBody(BaseModel):
 
 @router.patch("/{violation_id}/resolve")
 async def resolve_violation(
-    violation_id: str,
+    violation_id: uuid.UUID,
     body: ResolveBody,
     ws: Workspace = Depends(get_current_workspace),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     result = await db.execute(
-        select(Violation).where(
-            Violation.id == uuid.UUID(violation_id), Violation.workspace_id == ws.id
-        )
+        select(Violation).where(Violation.id == violation_id, Violation.workspace_id == ws.id)
     )
     v = result.scalar_one_or_none()
     if not v:
         raise HTTPException(404, "Violation not found")
     v.resolved = True
-    v.resolved_by = "admin"
+    v.resolved_by = get_actor().name
     v.resolved_at = datetime.now(UTC)
+    add_audit_entry(
+        db,
+        ws,
+        "violation.resolved",
+        "violation",
+        v.id,
+        f"Marked a violation as resolved ({v.violation_type}, {v.severity})",
+        {"task_id": str(v.task_id), "notes": body.notes},
+    )
     await db.commit()
     return {"resolved": True}

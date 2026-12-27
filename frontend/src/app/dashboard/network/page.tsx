@@ -5,6 +5,7 @@ import { usePolling } from "@/hooks/use-polling";
 import { LoadError } from "@/components/ui/load-error";
 import { network } from "@/lib/api";
 import type { IpAllowlistEntryItem, NetworkAccessRuleItem } from "@/lib/types";
+import { useAccess } from "@/components/access";
 import { Header } from "@/components/layout/header";
 import { Card, CardHeader, CardTitle, CardContent } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
@@ -25,7 +26,12 @@ import {
   Laptop,
 } from "lucide-react";
 
+const LOCKOUT_WARNING =
+  "Only the listed addresses will be able to open this dashboard. From anywhere else, such as a " +
+  "client's office or a phone hotspot, you would be locked out. Continue?";
+
 export default function NetworkPage() {
+  const canManage = useAccess().can("network:manage");
   const [activeTab, setActiveTab] = useState<"allowlist" | "rules" | "simulator">("allowlist");
   const [isAddingIp, setIsAddingIp] = useState(false);
   const [isAddingRule, setIsAddingRule] = useState(false);
@@ -78,8 +84,55 @@ export default function NetworkPage() {
     network.myIp().then((res) => setMyIp(res.client_ip)).catch(() => {});
   }, []);
 
+  const active = allowlist?.filter((e) => e.is_enabled && !e.is_expired) ?? [];
+  const forDashboard = active.filter((e) => e.scope !== "api");
+  const forAgents = active.filter((e) => e.scope !== "dashboard");
+
+  // Tell people that agents on this network are blocked before a demo fails
+  const [agentsBlockedHere, setAgentsBlockedHere] = useState(false);
+  const agentAddresses = forAgents.map((e) => e.cidr_or_ip).join();
+  useEffect(() => {
+    if (!myIp || !agentAddresses) {
+      setAgentsBlockedHere(false);
+      return;
+    }
+    network
+      .testPacket({ client_ip: myIp, scope: "api" })
+      .then((r) => setAgentsBlockedHere(!r.ip_allowlist_evaluation.allowed))
+      .catch(() => {});
+  }, [myIp, agentAddresses]);
+
+  function openAddMyIp() {
+    if (!myIp) return;
+    setNewCidr(myIp);
+    setNewLabel("My current network");
+    setNewScope("api"); // never restricts the dashboard by accident
+    setIsAddingIp(true);
+  }
+
+  async function handleOpenDashboard() {
+    if (!confirm("Let people sign in to this dashboard from any network?")) return;
+    try {
+      await network.openDashboard();
+    } catch (err: any) {
+      alert(err.message || "Failed to update the allowlist");
+    }
+    refreshAllowlist();
+  }
+
+  async function handleToggleIp(item: IpAllowlistEntryItem) {
+    if (!item.is_enabled && item.scope !== "api" && !confirm(LOCKOUT_WARNING)) return;
+    try {
+      await network.updateIpAllowlist(item.id, { is_enabled: !item.is_enabled });
+      refreshAllowlist();
+    } catch (err: any) {
+      alert(err.message || "Failed to update IP entry");
+    }
+  }
+
   async function handleAddIp() {
     if (!newCidr || !newLabel) return;
+    if (newScope !== "api" && !confirm(LOCKOUT_WARNING)) return;
     setSaving(true);
     try {
       let expiresAt: string | null = null;
@@ -170,18 +223,13 @@ export default function NetworkPage() {
       <Header
         title="Network Access Control & IP Allowlisting"
         description="Filter and protect firewall traffic by CIDR subnets, enforce IP allowlists, and test mesh network boundaries."
-        action={
+        action={canManage && (
           <div className="flex items-center gap-3">
             {myIp && (
               <Button
                 variant="outline"
                 size="sm"
-                onClick={() => {
-                  setNewCidr(myIp);
-                  setNewLabel("My Workstation IP");
-                  setNewScope("dashboard");
-                  setIsAddingIp(true);
-                }}
+                onClick={openAddMyIp}
                 className="flex items-center gap-1.5 font-mono text-xs"
               >
                 <Laptop size={14} className="text-accent" />
@@ -204,10 +252,60 @@ export default function NetworkPage() {
               <span>{activeTab === "rules" ? "Add Network Rule" : "Add Allowlist IP"}</span>
             </Button>
           </div>
-        }
+        )}
       />
 
       <LoadError error={allowlistError ?? rulesError} />
+
+      {allowlist && (
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-[13px]">
+          <Card className="material-base p-4 flex items-center justify-between gap-3">
+            <div>
+              <div className="text-ink-muted">This dashboard</div>
+              <div className="font-semibold text-ink-primary">
+                {forDashboard.length === 0
+                  ? "Opens from any network"
+                  : `Opens from ${forDashboard.length} listed ${forDashboard.length === 1 ? "address" : "addresses"} only`}
+              </div>
+            </div>
+            {canManage && forDashboard.length > 0 && (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={handleOpenDashboard}
+                className="shrink-0 whitespace-nowrap"
+              >
+                Open to any network
+              </Button>
+            )}
+          </Card>
+          <Card className="material-base p-4 flex items-center justify-between gap-3">
+            <div>
+              <div className="text-ink-muted">Agents &amp; API keys</div>
+              <div className="font-semibold text-ink-primary">
+                {forAgents.length === 0
+                  ? "Can connect from any network"
+                  : `Can connect from ${forAgents.length} listed ${forAgents.length === 1 ? "address" : "addresses"} only`}
+              </div>
+              {agentsBlockedHere && (
+                <div className="mt-1 text-block">
+                  Agents on the network you&apos;re using now ({myIp}) are blocked.
+                </div>
+              )}
+            </div>
+            {canManage && agentsBlockedHere && (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={openAddMyIp}
+                className="shrink-0 whitespace-nowrap"
+              >
+                Allow this network
+              </Button>
+            )}
+          </Card>
+        </div>
+      )}
 
       {/* Tabs */}
       <div className="flex border-b border-hairline gap-2">
@@ -252,13 +350,6 @@ export default function NetworkPage() {
                 <Globe size={18} className="text-accent" />
                 <span>Authorized IP Addresses &amp; Subnets</span>
               </div>
-              <Badge variant="outline" className="text-[10px] font-mono">
-                {!allowlist
-                  ? "Unknown"
-                  : allowlist.some((e) => e.is_enabled && !e.is_expired)
-                    ? "Allowlist Enforced"
-                    : "Open Access (No Filter)"}
-              </Badge>
             </CardTitle>
           </CardHeader>
           <CardContent className="p-0">
@@ -290,9 +381,11 @@ export default function NetworkPage() {
                           {item.cidr_or_ip}
                         </td>
                         <td className="py-3 px-4">
-                          <Badge variant="outline" className="uppercase text-[9px] font-mono">
-                            {item.scope}
-                          </Badge>
+                          {item.scope === "api"
+                            ? "Agents & API keys"
+                            : item.scope === "dashboard"
+                              ? "Dashboard"
+                              : "Both"}
                         </td>
                         <td className="py-3 px-4">
                           <Badge
@@ -307,14 +400,24 @@ export default function NetworkPage() {
                         </td>
                         <td className="py-3 px-4 font-mono text-ink-muted">{item.created_by || "admin"}</td>
                         <td className="py-3 px-4 text-right">
-                          <Button
-                            variant="ghost"
-                            size="xs"
-                            onClick={() => handleDeleteIp(item.id)}
-                            className="text-ink-muted hover:text-rose-400"
-                          >
-                            <Trash2 size={13} />
-                          </Button>
+                          {canManage && (
+                            <div className="flex items-center justify-end gap-1.5">
+                              {!item.is_expired && (
+                                <Button variant="ghost" size="xs" onClick={() => handleToggleIp(item)}>
+                                  {item.is_enabled ? "Disable" : "Enable"}
+                                </Button>
+                              )}
+                              <Button
+                                variant="ghost"
+                                size="xs"
+                                aria-label={`Delete ${item.label}`}
+                                onClick={() => handleDeleteIp(item.id)}
+                                className="text-ink-muted hover:text-rose-400"
+                              >
+                                <Trash2 size={13} />
+                              </Button>
+                            </div>
+                          )}
                         </td>
                       </tr>
                     ))
@@ -325,7 +428,8 @@ export default function NetworkPage() {
                           <ShieldCheck size={28} className="text-emerald-400 opacity-60" />
                           <span className="font-medium text-ink-primary">No IP Allowlist Configured</span>
                           <p className="text-xs text-ink-muted max-w-sm">
-                            Add authorized IP addresses to restrict dashboard &amp; API access to trusted networks.
+                            Agents and people can connect from any network. Add addresses to limit
+                            where agents and API keys may be used.
                           </p>
                         </div>
                       </td>

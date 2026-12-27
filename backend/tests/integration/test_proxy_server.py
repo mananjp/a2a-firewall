@@ -131,3 +131,53 @@ async def test_proxy_health_check_endpoint():
                     assert data["proxy_running"] is True
         finally:
             await proxy.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("content_type", "body", "expected"),
+    [
+        (
+            "application/json",
+            b'{"phone": 9820012345, "text": "ok"}',
+            b'{"phone": "[REDACTED:phone]", "text": "ok"}',
+        ),
+        (
+            "text/plain; charset=iso-8859-1",
+            b"Caf\xe9, +91 98200 12345",
+            b"Caf\xe9, [REDACTED:phone]",
+        ),
+        # Not a text: looks like a phone number, but changing it would destroy the file
+        ("image/png", b"\x89PNG\xff +91 98200 12345", b"\x89PNG\xff +91 98200 12345"),
+    ],
+    ids=["json", "latin", "binary"],
+)
+async def test_an_answer_stays_usable(
+    content_type: str, body: bytes, expected: bytes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Personal data is taken out of an answer without damaging the rest of it."""
+
+    def provider(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"content-type": content_type}, content=body)
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ca = CertificateAuthority(ca_dir=tmpdir)
+        proxy = A2AProxyServer(host="127.0.0.1", port=0, ca=ca)
+        await proxy.start()
+        assert proxy._server is not None
+        port = proxy._server.sockets[0].getsockname()[1]
+        try:
+            async with httpx.AsyncClient(
+                proxy=f"http://127.0.0.1:{port}", verify=ca.root_cert_path
+            ) as client:
+                real_client = httpx.AsyncClient
+                monkeypatch.setattr(
+                    "a2a_firewall.proxy.server.httpx.AsyncClient",
+                    lambda **_: real_client(transport=httpx.MockTransport(provider)),
+                )
+                answer = await client.post(
+                    "https://api.example.com/v1/chat", json={"messages": [{"content": "Hello"}]}
+                )
+            assert (answer.status_code, answer.content) == (200, expected)
+        finally:
+            await proxy.stop()

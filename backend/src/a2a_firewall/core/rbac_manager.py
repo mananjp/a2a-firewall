@@ -5,6 +5,7 @@ Defines standard role matrices, fine-grained capability tokens, and authorizatio
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from typing import Any
 
 # Complete registry of fine-grained permissions
@@ -23,7 +24,7 @@ ALL_PERMISSIONS: dict[str, str] = {
     "audit:export": "Export CSV/JSON audit packages and cryptographic evidence",
     # Compliance & Observability
     "compliance:read": "View compliance posture scores, framework rules, and gap reports",
-    "compliance:manage": "Install or remove compliance packs and export regulatory audit packages",
+    "compliance:manage": "Install or remove compliance packs",
     # Data Retention & Privacy
     "retention:read": "View data retention periods and storage consumption stats",
     "retention:manage": "Configure data aging periods, PII auto-scrubbing, and run manual purges",
@@ -31,7 +32,14 @@ ALL_PERMISSIONS: dict[str, str] = {
     "network:read": "View network access rules and IP allowlist entries",
     "network:manage": "Configure network CIDR rules, IP allowlists, and traffic boundaries",
     # SCIM & Identity
-    "scim:manage": "Manage SCIM 2.0 provisioning tokens and identity synchronization",
+    "scim:manage": "Manage SCIM 2.0 provisioning tokens, which can assign any role",
+    # API keys & model provider
+    "keys:manage": "Create API keys with full workspace access and configure the LLM provider",
+    # Human review
+    "review:read": "View messages held for human review, including their content",
+    "review:decide": "Approve or reject messages held for human review",
+    # Telemetry
+    "telemetry:read": "View live inspection telemetry",
     # SOC & Triage
     "soc:read": "View SOC security alerts, MITRE mappings, and live threat feed",
     "soc:write": "Acknowledge, investigate, assign, and resolve SOC security alerts",
@@ -69,6 +77,9 @@ STANDARD_ROLES: dict[str, dict[str, Any]] = {
             "agents:write",
             "soc:read",
             "soc:write",
+            "review:read",
+            "review:decide",
+            "telemetry:read",
             "members:read",
             "dlp:manage",
             "dlp:detokenize",
@@ -85,6 +96,8 @@ STANDARD_ROLES: dict[str, dict[str, Any]] = {
             "agents:read",
             "policies:read",
             "telemetry:read",
+            "review:read",
+            "review:decide",
             "network:read",
             "spend:read",
         ],
@@ -96,7 +109,8 @@ STANDARD_ROLES: dict[str, dict[str, Any]] = {
             "audit:read",
             "audit:export",
             "compliance:read",
-            "compliance:manage",
+            "review:read",
+            "telemetry:read",
             "spend:read",
             "policies:read",
             "network:read",
@@ -115,6 +129,7 @@ STANDARD_ROLES: dict[str, dict[str, Any]] = {
             "policies:read",
             "spend:read",
             "soc:read",
+            "telemetry:read",
             "audit:read",
         ],
     },
@@ -129,11 +144,28 @@ STANDARD_ROLES: dict[str, dict[str, Any]] = {
             "network:read",
             "retention:read",
             "soc:read",
+            "telemetry:read",
             "audit:read",
             "members:read",
         ],
     },
 }
+
+
+def grants(permissions: Iterable[str], required: str) -> bool:
+    """Whether a set of permissions covers the required one, including wildcards."""
+    held = set(permissions)
+    return bool(held & {"*", required, f"{required.split(':')[0]}:*"})
+
+
+def expand(permissions: Iterable[str]) -> set[str]:
+    """Replace wildcards with the permissions they stand for."""
+    held = set(permissions)
+    return {p for p in ALL_PERMISSIONS if grants(held, p)}
+
+
+def is_known_permission(permission: str) -> bool:
+    return permission == "*" or bool(expand([permission]))
 
 
 def has_permission(
@@ -142,37 +174,5 @@ def has_permission(
     required_permission: str,
 ) -> bool:
     """Evaluate whether a role + custom permission overrides grant the requested permission."""
-    if role == "admin":
-        return True
-
-    # Check custom permission overrides first
-    perms = set(custom_permissions or [])
-    if "*" in perms or required_permission in perms:
-        return True
-
-    # Wildcard prefix match (e.g. "spend:*" matches "spend:read")
-    req_domain = required_permission.split(":")[0] if ":" in required_permission else ""
-    if f"{req_domain}:*" in perms:
-        return True
-
-    # Check standard role default permissions
-    role_def = STANDARD_ROLES.get(role)
-    if role_def:
-        role_perms = set(role_def.get("permissions", []))
-        if "*" in role_perms or required_permission in role_perms:
-            return True
-        if f"{req_domain}:*" in role_perms:
-            return True
-
-    return False
-
-
-def get_role_permissions(role: str, custom_permissions: list[str] | None = None) -> list[str]:
-    """Return the effective list of permissions for a role with overrides."""
-    if role == "admin":
-        return list(ALL_PERMISSIONS.keys())
-    role_def = STANDARD_ROLES.get(role, {})
-    base = set(role_def.get("permissions", []))
-    if custom_permissions:
-        base.update(custom_permissions)
-    return sorted(base)
+    role_perms = STANDARD_ROLES.get(role, {}).get("permissions", [])
+    return grants([*role_perms, *(custom_permissions or [])], required_permission)

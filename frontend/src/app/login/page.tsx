@@ -4,7 +4,7 @@ import { useState, Suspense, type FormEvent } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import Link from "next/link";
 import Image from "next/image";
-import { auth, setApiKey } from "@/lib/api";
+import { auth, signInWithKey } from "@/lib/api";
 import { useToast } from "@/components/ui/toast";
 import { ShieldAlert, ArrowRight, KeyRound, UserPlus, TestTube2, ArrowLeft, Lock } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -16,7 +16,7 @@ type Tab = "signin" | "register" | "apikey";
 
 const DEMO_ROLES = [
   { email: "admin@a2afirewall.dev", label: "Admin (Full Demo)", desc: "Enterprise • All features unlocked", isPrimary: true },
-  { email: "auditor@a2afirewall.dev", label: "Auditor", desc: "Team tier • Read-only review" },
+  { email: "auditor@a2afirewall.dev", label: "Auditor", desc: "Team tier • Own workspace" },
   { email: "trial@a2afirewall.dev", label: "Trial", desc: "Pro tier • Standard bounds" },
   { email: "traffic@a2afirewall.dev", label: "Traffic", desc: "Gateway • Agent mesh" },
 ];
@@ -40,9 +40,18 @@ function LoginFormContent() {
       const res = await auth.login(email, password || undefined);
       toast({
         title: "Authenticated",
-        description: `${res.admin_email} (${(res.account?.tier || "free").toUpperCase()} Tier)`,
+        description: res.account?.email ?? res.admin_email,
         variant: "success",
       });
+      if (res.key_replaced) {
+        toast({
+          title: "Your workspace key was replaced",
+          description:
+            "The old one was given out at every sign-in. Scripts that used it need a new key from the API Keys page. This happens only once.",
+          variant: "warning",
+          duration: 30000,
+        });
+      }
       router.push(nextUrl);
     } catch (err) {
       toast({
@@ -80,7 +89,7 @@ function LoginFormContent() {
   function handleApiKey(e: FormEvent) {
     e.preventDefault();
     if (apiKeyInput.trim()) {
-      setApiKey(apiKeyInput.trim());
+      signInWithKey(apiKeyInput.trim());
       toast({ title: "API Key Connected", variant: "success" });
       router.push(nextUrl);
     }
@@ -260,10 +269,10 @@ function LoginFormContent() {
             {tab === "apikey" && (
               <form onSubmit={handleApiKey} className="space-y-4">
                 <Input
-                  label="Bearer Workspace Key"
+                  label="Workspace or API key"
                   value={apiKeyInput}
                   onChange={(e) => setApiKeyInput(e.target.value)}
-                  placeholder="ws_..."
+                  placeholder="ws_... or a2a_sk_..."
                   required
                 />
                 <Button

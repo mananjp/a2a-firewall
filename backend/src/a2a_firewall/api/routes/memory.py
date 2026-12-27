@@ -145,10 +145,12 @@ async def store_memory(
 
     # Dedup by content hash within the workspace.
     existing = await db.execute(
-        select(MemoryEntry).where(
+        select(MemoryEntry.id)
+        .where(
             MemoryEntry.workspace_id == agent.workspace_id,
             MemoryEntry.content_hash == decision_hash,
         )
+        .limit(1)
     )
     if existing.scalar_one_or_none() is None:
         db.add(

@@ -119,8 +119,14 @@ const vaultRes = await firewall.tokenize(
 const vaultText = vaultRes.tokenized_text;
 console.log(`Tokenized: ${vaultText}`);
 
-// 2. Safely detokenize when authorized business purpose is provided
-const detokenizedRes = await firewall.detokenize(
+// 2. Restore the text. Agent keys can't do this: use a client with a key from the
+//    API Keys page, in the service that may see the data. It is in the audit log.
+const support = new A2AFirewall({
+  firewallUrl: 'http://localhost:8000',
+  agentApiKey: 'a2a_sk_...',
+  agentId: 'support-service',
+});
+const detokenizedRes = await support.detokenize(
   vaultText,
   'customer_support_verification'
 );

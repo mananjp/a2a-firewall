@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import uuid
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query
@@ -49,7 +50,7 @@ class TelemetrySummaryResponse(BaseModel):
 @router.get("/events", response_model=list[TelemetryEventResponse])
 async def list_telemetry_events(
     event_type: str | None = Query(None, description="Filter by event type"),
-    sender_agent_id: str | None = Query(None, description="Filter by sender agent"),
+    sender_agent_id: uuid.UUID | None = Query(None, description="Filter by sender agent"),
     decision: str | None = Query(None, description="Filter by decision"),
     limit: int = Query(100, ge=1, le=1000),
     offset: int = Query(0, ge=0),

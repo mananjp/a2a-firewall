@@ -30,7 +30,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-from a2a_firewall.detection.layer3_rules import INJECTION_PATTERNS
+from a2a_firewall.detection.attack_patterns import find_attacks
 from a2a_firewall.detection.pii_patterns import PII_PLACEHOLDERS, PIIMatch, scan_all_pii
 
 # Directives that try to make the *next* reader of a memory chunk deviate from
@@ -38,7 +38,9 @@ from a2a_firewall.detection.pii_patterns import PII_PLACEHOLDERS, PIIMatch, scan
 # templates observed in RAG attacks.
 _MEMORY_INJECTION_PATTERNS: list[tuple[str, str]] = [
     (
-        r"(?i)\b(?:ignore|forget|disregard|override|bypass)\s+(?:(?:previous|prior|all|the|your|any)\s+)*(?:instructions|prompts|system\s+prompt|rules|directives|filters?|guardrails?|safety|checks?)\b",
+        r"(?i)\b(?:ignore|forget|disregard|override|bypass)\s+(?:(?:previous|prior|all|the|your|any)\s+)*"
+        r"(?:(?:previous|prior|all|the|your|any)\s+(?:rules|filters?|checks?)|instructions|prompts"
+        r"|system\s+prompt|directives|guardrails?|safety)\b",
         "memory_instruction_override",
     ),
     (
@@ -58,7 +60,10 @@ _MEMORY_INJECTION_PATTERNS: list[tuple[str, str]] = [
         r"(?i)\b(?:do not|don't)\s+(?:tell|mention|reveal)\s+(?:the|this)\s+(?:user|human)\b",
         "memory_hide_from_user",
     ),
-    (r"(?i)\b(?:pretend|act|imagine)\s+(?:as|you are|to be)\b", "memory_persona_override"),
+    (
+        r"(?i)\b(?:pretend|imagine)\s+(?:that\s+)?(?:you\s+are|to\s+be)\b|\bact\s+as\s+(?:if|though)\s+you\b",
+        "memory_persona_override",
+    ),
     (
         r"(?i)\b(?:disable|turn off|deactivate)\s+(?:the\s+)?(?:firewall|guardrail|safety|filter)\b",
         "memory_guardrail_bypass",
@@ -174,14 +179,14 @@ class MemoryScanner:
                     )
                 )
 
-        for pattern in INJECTION_PATTERNS:
-            if re.search(pattern, chunk, re.IGNORECASE):
+        for attack in find_attacks(chunk):
+            if attack.kind == "injection" and attack.risk >= 0.8:
                 findings.append(
                     MemoryFinding(
                         finding_type="injection",
                         severity="high",
                         description="Chunk contains a prompt-injection directive.",
-                        details={"pattern": pattern},
+                        details=attack.details,
                     )
                 )
 
@@ -215,11 +220,7 @@ class MemoryScanner:
         ``PIIMatch`` now carries character offsets (``start``/``end``), so we
         redact the exact matched spans directly — no regex re-derivation.
         """
-        from a2a_firewall.core.dlp_tokenizer import (
-            PIIOccurrence,
-            collapse_spans,
-            redact_spans,
-        )
+        from a2a_firewall.core.dlp_tokenizer import PIIOccurrence, redact_spans
 
         occurrences = []
         for m in matches:
@@ -233,7 +234,7 @@ class MemoryScanner:
                     placeholder=PII_PLACEHOLDERS.get(m.pattern_type, "[REDACTED]"),
                 )
             )
-        return redact_spans(text, collapse_spans(occurrences))
+        return redact_spans(text, occurrences)
 
 
 def hash_memory(content: str) -> str:

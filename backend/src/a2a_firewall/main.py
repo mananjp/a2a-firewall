@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import socket
@@ -52,14 +53,17 @@ from a2a_firewall.api.routes import (
 from a2a_firewall.api.routes import (
     settings as settings_routes,
 )
+from a2a_firewall.core.actor import set_client_ip
 from a2a_firewall.core.config import settings
 from a2a_firewall.core.jwt_auth import decode_access_token
 from a2a_firewall.core.network_security import check_ip_allowlist, extract_client_ip
 from a2a_firewall.core.rate_limit import check_workspace, check_workspace_async, get_backend
 from a2a_firewall.core.rate_limit import configure as configure_rate_limit
+from a2a_firewall.core.retention_engine import run_daily_cleanup
 from a2a_firewall.core.security import hash_api_key
 from a2a_firewall.core.sentry import setup_sentry
 from a2a_firewall.core.telemetry import setup_telemetry
+from a2a_firewall.core.threat_intel_consumer import run_feed_polling
 from a2a_firewall.db.database import AsyncSessionLocal, engine, is_db_disconnect_error
 from a2a_firewall.db.models import Agent, APIKeyRecord, Workspace
 
@@ -120,7 +124,13 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
                 "Do not use these defaults in production or non-debug environments!",
                 ", ".join(insecure_defaults),
             )
+    background = [asyncio.create_task(run_daily_cleanup())]
+    if settings.TAXII_ENABLED:
+        background.append(asyncio.create_task(run_feed_polling()))
     yield
+    for task in background:
+        task.cancel()
+    await asyncio.gather(*background, return_exceptions=True)
     # Clean up database connection pool on shutdown before event loop closes
     try:
         await engine.dispose()
@@ -214,6 +224,8 @@ async def security_and_rate_limit_middleware(request: Request, call_next: Any) -
         "/v1/workspaces/register",
         "/v1/auth/register",
         "/v1/auth/login",
+        "/v1/auth/invite",
+        "/v1/auth/invite/accept",
         "/v1/auth/oauth/github/url",
         "/v1/auth/oauth/github/callback",
         "/v1/network/my-ip",
@@ -222,6 +234,7 @@ async def security_and_rate_limit_middleware(request: Request, call_next: Any) -
     )
 
     client_ip = extract_client_ip(request)
+    set_client_ip(client_ip)
     auth_header = request.headers.get("authorization", "")
     key: str | None = f"ip:{client_ip}"
     ws_id = None

@@ -1,8 +1,9 @@
-"""Lineage-aware DLP routes.
+"""DLP routes.
 
 Exposes tenant DLP policy management plus an inspect/classify API backed by
-``core/dlp_engine.DLPEngine`` and the persisted ``dlp_policies`` table. All
-endpoints require an authenticated agent (workspace-scoped key).
+``core/dlp_engine.DLPEngine`` and the persisted ``dlp_policies`` table, and the
+token vault (``core/vault``). Agents may use everything that hides personal data,
+but not change the rules or restore the data: see ``_AGENT_ROUTES`` in ``api/deps``.
 """
 
 from __future__ import annotations
@@ -15,10 +16,13 @@ from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from a2a_firewall.api.deps import get_current_workspace_flexible
+from a2a_firewall.core.audit_logger import add_audit_entry, changes
 from a2a_firewall.core.dlp_engine import DLPEngine, DlpRule
-from a2a_firewall.core.vault import SecureTokenVault, create_dev_vault
+from a2a_firewall.core.dlp_tokenizer import PIIOccurrence, replace_spans
+from a2a_firewall.core.vault import TokenVault
 from a2a_firewall.db.database import get_db
 from a2a_firewall.db.models import DlpPolicy, Workspace
+from a2a_firewall.detection.pii_patterns import scan_all_pii
 
 VALID_ACTIONS = {"allow", "redact", "tokenize", "hash", "block"}
 VALID_CLASSES = {"financial", "identity", "health", "contact", "sensitive"}
@@ -84,12 +88,7 @@ async def _load_engine(db: AsyncSession, ws: Workspace, tokenize_mode: bool = Fa
         )
     )
     rules = [_to_rule(p) for p in result.scalars().all()]
-    return DLPEngine(
-        rules=rules,
-        workspace_id=str(ws.id),
-        secure_vault=_get_vault(),
-        tokenize_mode=tokenize_mode,
-    )
+    return DLPEngine(rules, TokenVault(ws.id), tokenize_mode=tokenize_mode)
 
 
 @router.post("/inspect", response_model=InspectResponse)
@@ -105,6 +104,8 @@ async def inspect_payload(
         destination=body.destination,
         purpose=body.purpose,
     )
+    await engine.vault.save(db)
+    await db.commit()
     return InspectResponse(
         action=decision.action,
         blocked=decision.blocked,
@@ -148,6 +149,10 @@ async def get_policy(
     db: AsyncSession = Depends(get_db),
 ) -> list[PolicyResponse]:
     """List the tenant's current DLP policy rules."""
+    return await _policy(db, ws)
+
+
+async def _policy(db: AsyncSession, ws: Workspace) -> list[PolicyResponse]:
     result = await db.execute(select(DlpPolicy).where(DlpPolicy.workspace_id == ws.id))
     return [
         PolicyResponse(
@@ -159,6 +164,12 @@ async def get_policy(
         )
         for p in result.scalars().all()
     ]
+
+
+def _recorded_rules(rules: list[PolicyResponse]) -> dict[str, Any]:
+    """The rules in a fixed order, so that saving them unchanged is not a change."""
+    ordered = sorted(rules, key=lambda r: (r.data_class, r.destination, r.action))
+    return {"rules": [rule.model_dump() for rule in ordered]}
 
 
 @router.put("/policy", response_model=list[PolicyResponse])
@@ -174,6 +185,7 @@ async def put_policy(
         if rule.data_class not in VALID_CLASSES:
             raise HTTPException(status_code=422, detail=f"Invalid data class: {rule.data_class}")
 
+    before = await _policy(db, ws)
     await db.execute(delete(DlpPolicy).where(DlpPolicy.workspace_id == ws.id))
     for rule in body:
         db.add(
@@ -186,35 +198,25 @@ async def put_policy(
                 enabled=rule.enabled,
             )
         )
-    await db.commit()
-
-    result = await db.execute(select(DlpPolicy).where(DlpPolicy.workspace_id == ws.id))
-    return [
-        PolicyResponse(
-            data_class=p.data_class,
-            destination=p.destination,
-            action=p.action,
-            allowed_purposes=p.allowed_purposes or None,
-            enabled=p.enabled,
+    await db.flush()
+    after = await _policy(db, ws)
+    diff = changes(_recorded_rules(before), _recorded_rules(after))
+    if diff:
+        add_audit_entry(
+            db,
+            ws,
+            "dlp.policy_updated",
+            "dlp_policy",
+            description=f"Replaced the data protection rules ({len(before)} before, {len(after)} now)",
+            diff=diff,
         )
-        for p in result.scalars().all()
-    ]
+    await db.commit()
+    return after
 
 
 # ---------------------------------------------------------------------------
-# Tokenize / Detokenize endpoints (backed by SecureTokenVault)
+# Token vault
 # ---------------------------------------------------------------------------
-
-# Module-level vault singleton (dev mode: in-memory).
-# Production deployments override via startup event or DI.
-_vault: SecureTokenVault | None = None
-
-
-def _get_vault() -> SecureTokenVault:
-    global _vault
-    if _vault is None:
-        _vault = create_dev_vault()
-    return _vault
 
 
 class TokenizeRequest(BaseModel):
@@ -248,79 +250,40 @@ class DetokenizeResponse(BaseModel):
 async def tokenize_text(
     body: TokenizeRequest,
     ws: Workspace = Depends(get_current_workspace_flexible),
+    db: AsyncSession = Depends(get_db),
 ) -> TokenizeResponse:
-    """Tokenize sensitive entities in ``text``, replacing them with vault tokens.
-
-    Uses the PII scanner to find sensitive spans, then replaces each with a
-    secure vault token (AES-256-GCM encrypted, HMAC-SHA256 indexed).
-    """
-    from a2a_firewall.detection.pii_patterns import scan_all_pii
-
-    vault = _get_vault()
-    workspace_id = str(ws.id)
-    text = body.text
-
-    matches = scan_all_pii(text)
-    if not matches:
-        return TokenizeResponse(tokenized_text=text)
-
-    # Sort by start position, widest first for overlap resolution
-    matches.sort(key=lambda m: (m.start, -(m.end - m.start)))
-    kept: list[Any] = []
-    for m in matches:
-        if any(k.start < m.end and m.start < k.end for k in kept):
-            continue
-        kept.append(m)
-
-    # Replace spans from right to left to preserve offsets
-    result = text
-    for m in sorted(kept, key=lambda x: x.start, reverse=True):
-        value = text[m.start : m.end]
-        token = vault.tokenize(
-            workspace_id=workspace_id,
-            entity_type=body.entity_type or m.data_class,
-            value=value,
-            classification=m.data_class,
-            actor=f"ws:{workspace_id}",
-        )
-        result = result[: m.start] + token + result[m.end :]
-
-    return TokenizeResponse(tokenized_text=result)
+    """Replace the personal data in ``text`` by tokens, whatever the DLP rules say."""
+    found = [
+        PIIOccurrence(value=body.text[m.start : m.end], start=m.start, end=m.end)
+        for m in scan_all_pii(body.text)
+    ]
+    vault = TokenVault(ws.id)
+    tokenized = replace_spans(body.text, found, lambda o: vault.tokenize(o.value, body.entity_type))
+    await vault.save(db)
+    await db.commit()
+    return TokenizeResponse(tokenized_text=tokenized)
 
 
 @router.post("/detokenize", response_model=DetokenizeResponse)
 async def detokenize_text(
     body: DetokenizeRequest,
     ws: Workspace = Depends(get_current_workspace_flexible),
+    db: AsyncSession = Depends(get_db),
 ) -> DetokenizeResponse:
-    """Detokenize vault tokens in ``text`` back to their original values.
+    """Restore the original values of the tokens in ``text``.
 
-    Restricted to **workspace API keys** (not agent keys): detokenization
-    reveals plaintext PII, so individual agents/n8n nodes cannot invoke it
-    directly. Requires ``purpose`` for the audit trail of each look-up.
+    This reveals personal data, so agent keys cannot do it, and the audit log records who
+    asked, how many tokens they restored and the ``purpose`` they gave, but never the values.
     """
-    import re
-
-    vault = _get_vault()
-    workspace_id = str(ws.id)
-    text = body.text
-
-    # Find all vault tokens in the text
-    token_pattern = re.compile(r"tok_[a-zA-Z0-9_]+_[A-Za-z0-9_-]{16,}")
-    result = text
-
-    for match in reversed(list(token_pattern.finditer(text))):
-        token = match.group(0)
-        try:
-            original = vault.detokenize(
-                workspace_id=workspace_id,
-                token=token,
-                actor=f"ws:{workspace_id}",
-                purpose=body.purpose,
-            )
-            result = result[: match.start()] + original + result[match.end() :]
-        except KeyError:
-            # Unknown or expired token — leave it in place
-            pass
-
-    return DetokenizeResponse(text=result)
+    text, restored, found = await TokenVault(ws.id).restore(db, body.text)
+    if found:
+        add_audit_entry(
+            db,
+            ws,
+            "dlp.detokenized",
+            "dlp_token",
+            description=f"Restored {restored} of {found} tokens to their original values",
+            diff={"purpose": body.purpose},
+        )
+        await db.commit()
+    return DetokenizeResponse(text=text)

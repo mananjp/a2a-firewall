@@ -17,6 +17,36 @@ export interface Workspace {
   compliance_frameworks?: string[];
   ips_mode?: string;
   created_at: string;
+  /** When the workspace key was made. Null if an older version gave it out at sign-in. */
+  api_key_created_at?: string | null;
+  /** What the signed-in person may do. An older server does not send it. */
+  access?: {
+    name: string;
+    kind: "user" | "workspace_key" | "api_key";
+    role: string;
+    permissions: string[];
+  };
+}
+
+/** The signed-in account and every workspace it can open. */
+export interface Me {
+  account: {
+    id: string;
+    email: string;
+    full_name: string | null;
+    tier: string;
+    provider: string;
+    has_password: boolean;
+  };
+  workspaces: Array<{ id: string; name: string; admin_email: string; role: string }>;
+}
+
+export interface Invite {
+  workspace_name: string;
+  email: string;
+  name: string;
+  role: string;
+  has_account: boolean;
 }
 
 export interface Agent {
@@ -28,8 +58,29 @@ export interface Agent {
   workspace_id?: string;
 }
 
+/** Whether one agent may send tasks of one type (null: any) to another. */
+export interface AgentPermission {
+  id: string;
+  sender_id: string;
+  receiver_id: string;
+  receiver_name: string;
+  task_type: string | null;
+  allowed: boolean;
+}
+
 export interface AgentWithKey extends Agent {
   api_key: string;
+}
+
+export interface ApiKeyItem {
+  id: string;
+  name: string;
+  /** The first and last characters, enough to recognise it. */
+  key_prefix: string;
+  created_at: string;
+  created_by?: string | null;
+  last_used_at?: string | null;
+  expires_at?: string | null;
 }
 
 export interface Violation {
@@ -56,8 +107,21 @@ export interface ReviewItem {
   task_id: string;
   review_token: string;
   expires_at: string;
-  status?: string;
-  reviewer_notes?: string;
+  status: "pending" | "approved" | "rejected";
+  trace_id: string | null;
+  sender: string | null;
+  receiver: string | null;
+  task_type: string;
+  risk_score: number;
+  payload: unknown;
+  decision_reason: string | null;
+  /** The policy that asked for a review, if one did. */
+  policy: string | null;
+  /** What the checks found. An older server does not send it. */
+  violations?: Array<{ type: string; severity: Severity }>;
+  reviewer_notes: string | null;
+  decided_by: string | null;
+  decided_at: string | null;
 }
 
 export interface FirewallResponse {
@@ -130,7 +194,10 @@ export interface StatsOverview {
 export interface LoginResponse {
   workspace_id: string;
   admin_email: string;
-  api_key: string;
+  /** Only for a workspace that was just made. */
+  api_key: string | null;
+  /** The workspace key came from an older version and had to be replaced. */
+  key_replaced?: boolean;
   session_token?: string;
   account?: {
     id: string;
@@ -183,14 +250,6 @@ export interface SubscribeResponse {
   tier?: string;
   message?: string;
   is_simulated?: boolean;
-}
-
-export interface AgentIdentity {
-  agent_id: string;
-  workspace_id: string;
-  public_key: string;
-  card: Record<string, unknown>;
-  message: string;
 }
 
 export interface DelegationToken {
@@ -451,6 +510,8 @@ export interface WorkspaceMemberItem {
   permissions: string[];
   effective_permissions: string[];
   is_active: boolean;
+  is_owner: boolean;
+  status: "joined" | "invited" | "not_joined";
   scim_external_id: string | null;
   created_at: string | null;
 }

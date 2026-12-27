@@ -1,123 +1,95 @@
 # Copyright (c) 2026 Manan Jayeshkumar Panchal.
 # Licensed under the Apache License, Version 2.0.
-"""Unit tests for the secure DLP token vault (core/vault.py)."""
+"""Unit tests for the tokens the DLP vault makes. See ``tests/integration/test_dlp_vault.py``
+for storing and restoring the values."""
 
 from __future__ import annotations
 
+import hashlib
+import re
+import uuid
+
 import pytest
 
-from a2a_firewall.core.vault import (
-    EnvKeyProvider,
-    InMemoryVaultStore,
-    NullAuditSink,
-    SecureTokenVault,
+from a2a_firewall.core import vault as vault_module
+from a2a_firewall.core.config import settings
+from a2a_firewall.core.vault import _TOKEN, EnvKeyProvider, TokenVault
+from a2a_firewall.detection.pii_patterns import scan_all_pii
+
+KEYS = EnvKeyProvider("test-master-secret")
+CARD = "4111 1111 1111 1111"
+
+
+def _vault() -> TokenVault:
+    return TokenVault(uuid.uuid4(), KEYS)
+
+
+def test_the_same_value_gets_the_same_token() -> None:
+    one = _vault()
+    again = TokenVault(one.workspace_id, KEYS)  # another request, or after a restart
+    assert one.tokenize(CARD, "card") == again.tokenize(CARD, "card")
+    assert one.tokenize(CARD, "card") != one.tokenize("4111 1111 1111 1112", "card")
+    assert one.tokenize(CARD, "card") != _vault().tokenize(CARD, "card")
+
+
+@pytest.mark.parametrize(
+    ("kind", "name"),
+    [
+        ("credit_card", "credit_card"),
+        ("Credit Card", "credit_card"),
+        ("kind-of/data", "kind_of_data"),
+        ("", "pii"),
+        ("कार्ड", "pii"),
+        ("_x" * 50, "x_" * 14 + "x"),
+    ],
 )
+@pytest.mark.parametrize("after", ["", " and more", "abc", "_1", "-0f", "0f" * 40])
+def test_a_token_is_found_again_in_any_text(kind: str, name: str, after: str) -> None:
+    token = _vault().tokenize(CARD, kind)
+    assert re.fullmatch(rf"tok_{name}_[0-9a-f]{{32}}", token)
+    assert _TOKEN.findall(f"Card:{token}{after}") == [token]
+    assert _TOKEN.findall(f"CARD:{token.upper()}{after}") == [token.upper()]
 
 
-@pytest.fixture()
-def vault() -> SecureTokenVault:
-    return SecureTokenVault(
-        store=InMemoryVaultStore(),
-        keys=EnvKeyProvider("test-master-secret"),
-        audit=NullAuditSink(),
+def test_tokens_are_not_taken_for_personal_data_themselves() -> None:
+    vault = _vault()
+    for kind in ("pii", "financial", "identity", "health", "contact", "sensitive"):
+        for i in range(200):
+            assert scan_all_pii(f"Paid with {vault.tokenize(str(i), kind)}, thanks") == []
+
+
+def test_a_hash_cannot_be_guessed_without_the_key() -> None:
+    vault = _vault()
+    assert vault.hash(CARD) == vault.hash(CARD)
+    assert vault.hash(CARD) not in (_vault().hash(CARD), hashlib.sha256(CARD.encode()).hexdigest())
+    assert vault.hash(CARD)[:32] not in vault.tokenize(CARD, "card")
+
+
+def test_values_are_encrypted_and_bound_to_their_token() -> None:
+    vault = _vault()
+    token = vault.tokenize(CARD, "card")
+    stored = vault._new[token]
+    assert CARD.encode() not in stored["ciphertext"]
+    key = KEYS.get(str(vault.workspace_id), stored["key_id"])
+    cipher = vault_module.AESGCM(key)
+    bound_to = vault._bound_to(token)
+    assert cipher.decrypt(stored["nonce"], stored["ciphertext"], bound_to).decode() == CARD
+    for other in (vault._bound_to("tok_card_" + "0" * 32), _vault()._bound_to(token)):
+        with pytest.raises(vault_module.InvalidTag):
+            cipher.decrypt(stored["nonce"], stored["ciphertext"], other)
+
+
+def test_which_secret_is_used(monkeypatch: pytest.MonkeyPatch) -> None:
+    workspace = uuid.uuid4()
+
+    def token(secret: str) -> str:
+        monkeypatch.setattr(settings, "DLP_VAULT_SECRET", secret)
+        return TokenVault(workspace).tokenize(CARD, "card")
+
+    fallback = TokenVault(workspace, EnvKeyProvider(settings.SECRET_KEY)).tokenize(CARD, "card")
+    assert token("") == fallback
+    # The public placeholder of earlier .env.example files protects nothing
+    assert token("change-this-vault-secret-to-a-256-bit-random-string") == fallback
+    assert token("own-secret") == TokenVault(workspace, EnvKeyProvider("own-secret")).tokenize(
+        CARD, "card"
     )
-
-
-class TestTokenize:
-    def test_tokenize_returns_opaque_token(self, vault: SecureTokenVault) -> None:
-        token = vault.tokenize(
-            workspace_id="ws1",
-            entity_type="credit_card",
-            value="4111-1111-1111-1111",
-        )
-        assert token.startswith("tok_credit_card_")
-        assert "4111" not in token
-
-    def test_tokenize_same_value_returns_same_token(self, vault: SecureTokenVault) -> None:
-        t1 = vault.tokenize(workspace_id="ws1", entity_type="email", value="test@example.com")
-        t2 = vault.tokenize(workspace_id="ws1", entity_type="email", value="test@example.com")
-        assert t1 == t2
-
-    def test_tokenize_different_workspace_different_token(self, vault: SecureTokenVault) -> None:
-        t1 = vault.tokenize(workspace_id="ws1", entity_type="ssn", value="123-45-6789")
-        t2 = vault.tokenize(workspace_id="ws2", entity_type="ssn", value="123-45-6789")
-        assert t1 != t2
-
-    def test_tokenize_different_value_different_token(self, vault: SecureTokenVault) -> None:
-        t1 = vault.tokenize(workspace_id="ws1", entity_type="email", value="a@test.com")
-        t2 = vault.tokenize(workspace_id="ws1", entity_type="email", value="b@test.com")
-        assert t1 != t2
-
-
-class TestDetokenize:
-    def test_detokenize_roundtrip(self, vault: SecureTokenVault) -> None:
-        token = vault.tokenize(workspace_id="ws1", entity_type="pii", value="sensitive-data-123")
-        result = vault.detokenize(
-            workspace_id="ws1", token=token, actor="tester", purpose="unit-test"
-        )
-        assert result == "sensitive-data-123"
-
-    def test_detokenize_unknown_token_raises(self, vault: SecureTokenVault) -> None:
-        with pytest.raises(KeyError, match="unknown or expired"):
-            vault.detokenize(
-                workspace_id="ws1",
-                token="tok_pii_nonexistent",
-                actor="tester",
-                purpose="test",
-            )
-
-    def test_detokenize_wrong_workspace_raises(self, vault: SecureTokenVault) -> None:
-        token = vault.tokenize(workspace_id="ws1", entity_type="pii", value="secret")
-        with pytest.raises(KeyError, match="unknown or expired"):
-            vault.detokenize(workspace_id="ws2", token=token, actor="tester", purpose="test")
-
-
-class TestAADTamper:
-    def test_aad_prevents_cross_workspace_decryption(self, vault: SecureTokenVault) -> None:
-        """Even if we manually move a record to another workspace's store,
-        the AAD binding would cause decryption to fail."""
-        token = vault.tokenize(workspace_id="ws1", entity_type="pii", value="secret")
-        # Normal detokenize works
-        assert (
-            vault.detokenize(workspace_id="ws1", token=token, actor="tester", purpose="test")
-            == "secret"
-        )
-        # Different workspace can't find the token
-        with pytest.raises(KeyError):
-            vault.detokenize(workspace_id="ws2", token=token, actor="tester", purpose="test")
-
-
-class TestAuditSink:
-    def test_tokenize_is_audited(self, vault: SecureTokenVault) -> None:
-        audit = vault.audit
-        assert isinstance(audit, NullAuditSink)
-        vault.tokenize(workspace_id="ws1", entity_type="pii", value="test")
-        assert len(audit.events) == 1
-        assert audit.events[0][0] == "dlp.tokenize"
-
-    def test_detokenize_is_audited(self, vault: SecureTokenVault) -> None:
-        audit = vault.audit
-        assert isinstance(audit, NullAuditSink)
-        token = vault.tokenize(workspace_id="ws1", entity_type="pii", value="test")
-        vault.detokenize(workspace_id="ws1", token=token, actor="tester", purpose="audit-check")
-        assert any(e[0] == "dlp.detokenize" for e in audit.events)
-
-    def test_denied_detokenize_is_audited(self, vault: SecureTokenVault) -> None:
-        audit = vault.audit
-        assert isinstance(audit, NullAuditSink)
-        with pytest.raises(KeyError):
-            vault.detokenize(
-                workspace_id="ws1",
-                token="tok_pii_bad",
-                actor="tester",
-                purpose="test",
-            )
-        assert any(e[0] == "dlp.detokenize.denied" for e in audit.events)
-
-
-class TestExpiration:
-    def test_expired_token_denied(self, vault: SecureTokenVault) -> None:
-        # Tokenize with 0-day TTL (immediately expired)
-        token = vault.tokenize(workspace_id="ws1", entity_type="pii", value="ephemeral", ttl_days=0)
-        with pytest.raises(KeyError, match="unknown or expired"):
-            vault.detokenize(workspace_id="ws1", token=token, actor="tester", purpose="test")

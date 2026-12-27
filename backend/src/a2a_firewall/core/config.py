@@ -1,9 +1,17 @@
 from __future__ import annotations
 
+from typing import Literal
 from urllib.parse import parse_qs, urlsplit, urlunsplit
 
 from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_DEMO_EMAILS = tuple(f"{n}@a2afirewall.dev" for n in ("admin", "auditor", "trial", "traffic"))
+
+
+def is_demo_email(email: str) -> bool:
+    """The demo logins are published, so visitors must not be able to shut each other out."""
+    return email.strip().lower() in _DEMO_EMAILS
 
 
 class Settings(BaseSettings):
@@ -60,7 +68,8 @@ class Settings(BaseSettings):
         self.DATABASE_URL = urlunsplit(parts._replace(query=""))
         return self
 
-    GROQ_API_KEY: str = "test_key"
+    # For workspaces without an LLM of their own. Empty: they are checked without an LLM.
+    GROQ_API_KEY: str = ""
     GROQ_MODEL: str = "openai/gpt-oss-120b"
     GROQ_TIMEOUT_SECONDS: float = 2.0
     GROQ_CACHE_TTL_SECONDS: int = 3600
@@ -71,7 +80,7 @@ class Settings(BaseSettings):
     SECRET_KEY: str = "test-secret-key"
     API_KEY_SALT: str = "test-salt"
     DEBUG: bool = False
-    ALLOWED_ORIGINS: str = "http://localhost:5173"
+    ALLOWED_ORIGINS: str = "http://localhost:3000"
     MAX_PAYLOAD_BYTES: int = 102400
     DEFAULT_FAIL_MODE: str = "closed"
     WORKSPACE_DEFAULT_DENY: bool = True
@@ -118,6 +127,9 @@ class Settings(BaseSettings):
 
     # BYOK (Bring Your Own Key) & Session Authentication
     BYOK_ENCRYPTION_KEY: str = ""  # 32-byte Fernet key; auto-derived from SECRET_KEY if empty
+    # Encrypts tokenized values (DLP); falls back to SECRET_KEY if empty. Values stored under
+    # another secret cannot be restored.
+    DLP_VAULT_SECRET: str = ""
     JWT_SECRET_KEY: str = ""  # HMAC secret; falls back to SECRET_KEY if empty
     JWT_ALGORITHM: str = "HS256"
     JWT_ACCESS_TOKEN_EXPIRE_MINUTES: int = 10080  # 7 days
@@ -126,6 +138,14 @@ class Settings(BaseSettings):
     ENABLE_DEMO_PERSONAS: bool = False
     # Lets any signed-in user switch tier without paying. Local demos only.
     ENABLE_DEMO_BILLING: bool = False
+    # The tier of accounts without a subscription. "enterprise" (no limits, LLM checks) is for
+    # installations of your own, where nobody has to pay for a plan.
+    DEFAULT_TIER: Literal["free", "pro", "team", "enterprise"] = "free"
+
+    # Lets workspaces use LLM servers, threat feeds and callbacks on private addresses and
+    # without https, such as a local Ollama. Only for installations of your own: with it,
+    # everyone who can sign up can make this server contact its internal network.
+    ALLOW_PRIVATE_URLS: bool = False
 
     # Review callback / webhook SSRF protection
     REVIEW_CALLBACK_ALLOWLIST: str = ""  # Comma-separated allowed domain suffixes/hostnames, e.g. "n8n.example.com,hooks.slack.com"
@@ -148,7 +168,6 @@ class Settings(BaseSettings):
 
     # STIX/TAXII Threat Intelligence
     TAXII_ENABLED: bool = True
-    TAXII_POLL_INTERVAL_MINUTES: int = 60
     STIX_EXPORT_MAX_OBJECTS: int = 10000
     TAXII_MAX_CONTENT_LENGTH: int = 10485760  # 10 MB
 

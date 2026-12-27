@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 from typing import Any
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
@@ -11,7 +12,9 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from a2a_firewall.api.deps import get_current_workspace_flexible
+from a2a_firewall.core.audit_logger import add_audit_entry, changes
 from a2a_firewall.core.byok_crypto import decrypt_api_key, encrypt_api_key, mask_api_key
+from a2a_firewall.core.network_security import outbound_transport, validate_outbound_url
 from a2a_firewall.core.provider_adapters import (
     DEFAULT_MODEL,
     ProviderConfig,
@@ -107,6 +110,25 @@ async def get_llm_config(
     )
 
 
+def _check_base_url(base_url: str | None) -> None:
+    if base_url and base_url.strip():
+        is_valid, reason = validate_outbound_url(base_url)
+        if not is_valid:
+            raise HTTPException(status_code=400, detail=f"base_url: {reason}")
+
+
+def _recorded_settings(cfg: WorkspaceLLMConfig) -> dict[str, Any]:
+    """What goes in the audit log. A URL can contain a key, so only its host does."""
+    return {
+        "provider": cfg.provider,
+        "model": cfg.model,
+        "host": urlsplit(cfg.base_url).hostname if cfg.base_url else None,
+        "llm_enabled": cfg.llm_enabled,
+        "timeout_seconds": cfg.timeout_seconds,
+        "cache_enabled": cfg.cache_enabled,
+    }
+
+
 @router.post("/llm")
 async def update_llm_config(
     body: UpdateLLMConfigRequest,
@@ -114,10 +136,12 @@ async def update_llm_config(
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     """Configure or update the workspace's Bring-Your-Own-Key LLM provider."""
+    _check_base_url(body.base_url)
     result = await db.execute(
         select(WorkspaceLLMConfig).where(WorkspaceLLMConfig.workspace_id == workspace.id)
     )
     cfg = result.scalar_one_or_none()
+    before = _recorded_settings(cfg) if cfg else {}
 
     encrypted_key = None
     if body.api_key is not None:
@@ -148,6 +172,18 @@ async def update_llm_config(
         cfg.timeout_seconds = body.timeout_seconds
         cfg.cache_enabled = body.cache_enabled
 
+    diff = changes(before, _recorded_settings(cfg))
+    if body.api_key is not None:
+        diff["api_key"] = "replaced" if encrypted_key else "removed"
+    if diff:
+        add_audit_entry(
+            db,
+            workspace,
+            "llm.settings_updated",
+            "llm_provider",
+            description=f"Changed the LLM provider settings ({cfg.provider})",
+            diff=diff,
+        )
     await db.commit()
     await db.refresh(cfg)
 
@@ -182,6 +218,7 @@ async def test_llm_connection(
         if body and body.base_url
         else (saved_cfg.base_url if saved_cfg and saved_cfg.base_url else "")
     )
+    _check_base_url(base_url)
     model: str | None = (
         body.model
         if body and body.model
@@ -214,6 +251,7 @@ async def test_llm_connection(
             model=model,
             base_url=base_url,
             timeout_seconds=5.0,
+            transport=outbound_transport(),
         ),
     )
 
@@ -260,6 +298,13 @@ async def delete_llm_config(
     )
     cfg = result.scalar_one_or_none()
     if cfg:
+        add_audit_entry(
+            db,
+            workspace,
+            "llm.settings_removed",
+            "llm_provider",
+            description=f"Removed the LLM provider settings and key ({cfg.provider})",
+        )
         await db.delete(cfg)
         await db.commit()
 

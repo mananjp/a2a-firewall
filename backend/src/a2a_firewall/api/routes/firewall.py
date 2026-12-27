@@ -1,25 +1,28 @@
 from __future__ import annotations
 
+import uuid
 from typing import Any
 
 from fastapi import APIRouter, Depends
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from a2a_firewall.api.deps import get_current_agent
+from a2a_firewall.core.workflow_quarantine import as_uuid
 from a2a_firewall.db.database import get_db
-from a2a_firewall.db.models import Agent, Workspace
-from a2a_firewall.detection.orchestrator import run_inspection
+from a2a_firewall.db.models import Agent, Task, Workspace
+from a2a_firewall.detection.orchestrator import refuse_unknown_receiver, run_inspection
 
 router = APIRouter()
 
 
 class InspectRequest(BaseModel):
-    task_id: str
+    # Send your own to make a repeated request safe: it gets the same answer again
+    task_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
     parent_task_id: str | None = None
     root_task_id: str | None = None
-    receiver_agent_id: str
+    receiver_agent_id: str  # id or name of an agent in the workspace
     task_type: str
     schema_version: str = "v1"
     payload: dict[str, Any]
@@ -39,6 +42,13 @@ class InspectRequest(BaseModel):
     # Ed25519 proof of sender identity, verified against the registered key.
     sender_signature: str | None = None
     message_hash: str | None = None
+
+    @field_validator("task_id", "parent_task_id", "root_task_id")
+    @classmethod
+    def validate_task_ids(cls, v: str | None) -> str | None:
+        if v and as_uuid(v) is None:
+            raise ValueError("must be a UUID")
+        return v
 
     @field_validator("review_callback_url")
     @classmethod
@@ -71,6 +81,38 @@ class InspectResponseRequest(BaseModel):
     redact_pii: bool = True
 
 
+async def _find_receiver(
+    db: AsyncSession, workspace_id: uuid.UUID, receiver: str
+) -> tuple[str | None, str]:
+    """The id of the agent a message is for, which may be given by name, or what is wrong."""
+    by_id = as_uuid(receiver)
+    found = await db.scalars(
+        select(Agent.id)
+        .where(
+            Agent.workspace_id == workspace_id,
+            Agent.id == by_id if by_id else Agent.name == receiver,
+        )
+        .limit(2)
+    )
+    match [str(agent_id) for agent_id in found]:
+        case [agent_id]:
+            return agent_id, ""
+        case []:
+            return None, "Not an agent of this workspace. Use an id or a name from the Agents page."
+        case _:
+            return None, "Several agents have this name. Use the agent's id."
+
+
+async def _has_known_parent(
+    db: AsyncSession, workspace_id: uuid.UUID, body: InspectRequest
+) -> bool:
+    parent = as_uuid(body.parent_task_id)
+    if parent == as_uuid(body.task_id):
+        return True  # a task that is its own parent: the workflow engine has to see that
+    known = select(Task.id).where(Task.id == parent, Task.workspace_id == workspace_id)
+    return await db.scalar(known) is not None
+
+
 @router.post("/inspect")
 async def inspect(
     body: InspectRequest,
@@ -79,8 +121,18 @@ async def inspect(
 ) -> dict[str, Any]:
     ws_result = await db.execute(select(Workspace).where(Workspace.id == agent.workspace_id))
     workspace = ws_result.scalar_one()
-    result = await run_inspection(body.model_dump(), agent, workspace, db)
-    return result
+    request = body.model_dump()
+    receiver_id, problem = await _find_receiver(db, workspace.id, body.receiver_agent_id)
+    if receiver_id is None:
+        return await refuse_unknown_receiver(request, problem, agent, workspace, db)
+    # The sender signed the receiver as written, so keep that next to the id
+    request["_signed_receiver"] = body.receiver_agent_id
+    request["receiver_agent_id"] = receiver_id
+    # A parent this workspace never sent, or that was cleaned up, cannot be linked. The
+    # message itself is still inspected like any other.
+    if body.parent_task_id and not await _has_known_parent(db, workspace.id, body):
+        request["parent_task_id"] = None
+    return await run_inspection(request, agent, workspace, db)
 
 
 @router.post("/inspect-response")

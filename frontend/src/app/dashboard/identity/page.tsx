@@ -1,16 +1,15 @@
 "use client";
 
 import { useState, useCallback, useEffect } from "react";
-import { identity, delegation, agents, ApiError } from "@/lib/api";
+import { identity, delegation, agents } from "@/lib/api";
 import { usePolling } from "@/hooks/use-polling";
 import { LoadError } from "@/components/ui/load-error";
-import type { Agent, AgentIdentity, DelegationToken } from "@/lib/types";
+import type { Agent, DelegationToken } from "@/lib/types";
 import { PageHeader } from "@/components/layout/page-header";
-import { Card } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Skeleton, CardSkeleton } from "@/components/ui/skeleton";
+import { CardSkeleton } from "@/components/ui/skeleton";
 import {
   KeyRound,
   ShieldCheck,
@@ -21,7 +20,6 @@ import {
   Copy,
   CheckCircle2,
   Lock,
-  ArrowRight,
 } from "lucide-react";
 
 export default function IdentityPage() {
@@ -30,7 +28,7 @@ export default function IdentityPage() {
       <PageHeader
         eyebrow="Layer 2 Cryptography"
         title="Agent Identity & Macaroon Delegation"
-        description="Manage agent cryptographic identities, Ed25519 public key registries, and attenuable macaroon delegation tokens."
+        description="Agents can sign their messages, and pass on limited permissions with delegation tokens."
       />
       <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
         <WorkspaceIdentityCard />
@@ -63,8 +61,11 @@ function WorkspaceIdentityCard() {
         </div>
       </div>
 
-      {/* 404 only means the root identity has not been created yet */}
-      <LoadError error={error instanceof ApiError && error.status === 404 ? null : error} />
+      <p className="text-[12px] text-ink-secondary leading-relaxed">
+        The workspace signs the evidence of its decisions and the identity cards of its agents with
+        this key. Anyone with the public key can check them.
+      </p>
+      <LoadError error={error} />
       {loading && !data && <CardSkeleton lines={2} hasHeader={false} />}
       {data && (
         <div className="space-y-3">
@@ -86,45 +87,22 @@ function WorkspaceIdentityCard() {
   );
 }
 
+const REGISTER_KEY = `import httpx
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+key = Ed25519PrivateKey.generate()
+private_key = key.private_bytes_raw().hex()  # keep it like a password
+httpx.post(
+    "https://YOUR-FIREWALL/v1/identity/register-identity",
+    headers={"Authorization": "Bearer THE-AGENTS-API-KEY"},
+    json={"public_key": key.public_key().public_bytes_raw().hex()},
+).raise_for_status()`;
+
 function AgentIdentityCard() {
-  const [agentList, setAgentList] = useState<Agent[]>([]);
-  const [selectedId, setSelectedId] = useState<string>("");
-  const [identityData, setIdentityData] = useState<AgentIdentity | null>(null);
-  const [loading, setLoading] = useState(false);
   const [copied, setCopied] = useState(false);
 
-  useEffect(() => {
-    agents.list().then((a) => {
-      setAgentList(a as Agent[]);
-      if (a.length > 0) setSelectedId(a[0].id);
-    });
-  }, []);
-
-  async function handleRegister() {
-    if (!selectedId) return;
-    setLoading(true);
-    try {
-      const keypair = await crypto.subtle.generateKey(
-        { name: "Ed25519" },
-        true,
-        ["sign", "verify"]
-      );
-      const pubRaw = await crypto.subtle.exportKey("raw", keypair.publicKey);
-      const pubHex = Array.from(new Uint8Array(pubRaw))
-        .map((b) => b.toString(16).padStart(2, "0"))
-        .join("");
-      const result = await identity.register(selectedId, pubHex);
-      setIdentityData(result);
-    } catch {
-      // Ignored
-    } finally {
-      setLoading(false);
-    }
-  }
-
   function handleCopy() {
-    if (!identityData) return;
-    navigator.clipboard.writeText(JSON.stringify(identityData.card, null, 2));
+    navigator.clipboard.writeText(REGISTER_KEY);
     setCopied(true);
     setTimeout(() => setCopied(false), 2000);
   }
@@ -136,64 +114,31 @@ function AgentIdentityCard() {
           <Fingerprint size={15} />
         </div>
         <div>
-          <h3 className="text-[14px] font-semibold text-ink-primary">Agent Keypair Registry</h3>
-          <span className="text-[11px] text-ink-muted">Register Ed25519 Public Keys</span>
+          <h3 className="text-[14px] font-semibold text-ink-primary">Signed Messages</h3>
+          <span className="text-[11px] text-ink-muted">Register an Agent&apos;s Ed25519 Public Key</span>
         </div>
       </div>
 
-      <div className="space-y-3">
-        <div>
-          <div className="eyebrow mb-1.5">Select Agent Target</div>
-          <select
-            value={selectedId}
-            onChange={(e) => setSelectedId(e.target.value)}
-            className="w-full rounded-lg border border-hairline bg-surface-elevated px-3 py-2 text-[12px] font-mono text-ink-primary focus:outline-none focus:border-accent"
-          >
-            {agentList.map((a) => (
-              <option key={a.id} value={a.id}>
-                {a.name} ({a.id.slice(0, 8)}...)
-              </option>
-            ))}
-          </select>
-        </div>
-
-        <Button
-          onClick={handleRegister}
-          disabled={!selectedId || loading}
-          variant="secondary"
-          size="sm"
-          className="gap-2 font-mono text-[12px]"
-        >
-          {loading ? <Loader2 size={13} className="animate-spin" /> : <KeyRound size={13} />}
-          {loading ? "Registering..." : "Generate & Register Ed25519 Key"}
+      <div className="space-y-3 text-[12px] text-ink-secondary leading-relaxed">
+        <p>
+          An agent can sign what it sends. The firewall refuses a signed message that was changed, or
+          that was not signed with the agent&apos;s registered key. Unsigned messages are still accepted.
+        </p>
+        <p>
+          The agent registers its public key once, with its own API key. It can&apos;t be replaced later,
+          and the private key never leaves the agent:
+        </p>
+        <pre className="font-mono text-[10px] text-ink-primary bg-surface-sunken p-3 rounded-lg border border-hairline overflow-x-auto">
+          {REGISTER_KEY}
+        </pre>
+        <p>
+          Then give the private key to the SDK, as <code>agent_private_key</code> (Python) or{" "}
+          <code>agentPrivateKey</code> (TypeScript).
+        </p>
+        <Button variant="outline" size="sm" onClick={handleCopy} className="gap-1.5 text-[11px]">
+          {copied ? <CheckCircle2 size={12} /> : <Copy size={12} />}
+          {copied ? "Copied" : "Copy code"}
         </Button>
-
-        {identityData && (
-          <div className="rounded-lg border border-hairline bg-surface-elevated p-3.5 space-y-2">
-            <div className="flex items-center justify-between">
-              <div className="text-[11px] text-allow font-semibold flex items-center gap-1 font-mono">
-                <ShieldCheck size={13} /> Ed25519 Registered
-              </div>
-              <button
-                onClick={handleCopy}
-                className="text-ink-muted hover:text-ink-primary transition-colors p-1"
-                aria-label="Copy identity card"
-              >
-                {copied ? <CheckCircle2 size={13} className="text-allow" /> : <Copy size={13} />}
-              </button>
-            </div>
-            <div>
-              <div className="eyebrow mb-0.5">Agent UUID</div>
-              <div className="font-mono text-[11px] text-ink-primary">{identityData.agent_id}</div>
-            </div>
-            <div>
-              <div className="eyebrow mb-0.5">Public Key</div>
-              <div className="font-mono text-[10px] break-all text-ink-muted bg-surface-sunken p-1.5 rounded border border-hairline">
-                {identityData.public_key}
-              </div>
-            </div>
-          </div>
-        )}
       </div>
     </div>
   );
@@ -202,8 +147,10 @@ function AgentIdentityCard() {
 function DelegationMinter() {
   const [agentList, setAgentList] = useState<Agent[]>([]);
   const [selectedId, setSelectedId] = useState<string>("");
-  const [caveats, setCaveats] = useState("task_type:research, max_depth:2");
+  const [caveats, setCaveats] = useState("task_type=research, max_depth=2");
   const [token, setToken] = useState<DelegationToken | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
   const [loading, setLoading] = useState(false);
 
   useEffect(() => {
@@ -216,15 +163,23 @@ function DelegationMinter() {
   async function handleMint() {
     if (!selectedId) return;
     setLoading(true);
+    setToken(null);
+    setError(null);
     try {
       const parsed = caveats.split(",").map((c) => c.trim()).filter(Boolean);
       const result = await delegation.mint(selectedId, parsed);
       setToken(result.token);
-    } catch {
-      // Ignored
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "The token could not be created");
     } finally {
       setLoading(false);
     }
+  }
+
+  function handleCopy() {
+    navigator.clipboard.writeText(JSON.stringify(token));
+    setCopied(true);
+    setTimeout(() => setCopied(false), 2000);
   }
 
   return (
@@ -261,8 +216,12 @@ function DelegationMinter() {
             value={caveats}
             onChange={(e) => setCaveats(e.target.value)}
             className="font-mono text-[12px]"
-            placeholder="task_type:research, max_depth:2"
+            placeholder="task_type=research, max_depth=2"
           />
+          <p className="mt-1.5 text-[11px] text-ink-muted">
+            What the token may be used for: task_type, resource_type, action, max_risk, max_depth,
+            receiver (agent id) and expires (Unix time).
+          </p>
         </div>
 
         <Button
@@ -275,6 +234,8 @@ function DelegationMinter() {
           {loading ? <Loader2 size={13} className="animate-spin" /> : <Plus size={13} />}
           {loading ? "Minting..." : "Mint Macaroon Token"}
         </Button>
+
+        {error && <p className="text-[12px] text-block">{error}</p>}
 
         {token && (
           <div className="rounded-lg border border-hairline bg-surface-elevated p-3.5 space-y-2">
@@ -290,6 +251,16 @@ function DelegationMinter() {
                 <Badge key={i} variant="allow" className="text-[10px]">{c}</Badge>
               ))}
             </div>
+            <div>
+              <div className="eyebrow mb-0.5">Token (not shown again)</div>
+              <div className="font-mono text-[10px] break-all text-ink-muted bg-surface-sunken p-1.5 rounded border border-hairline">
+                {JSON.stringify(token)}
+              </div>
+            </div>
+            <Button variant="outline" size="sm" onClick={handleCopy} className="gap-1.5 text-[11px]">
+              {copied ? <CheckCircle2 size={12} /> : <Copy size={12} />}
+              {copied ? "Copied" : "Copy token"}
+            </Button>
           </div>
         )}
       </div>
@@ -308,8 +279,9 @@ function DelegationVerifier() {
     try {
       const res = await delegation.verify(tokenInput.trim());
       setResult(res);
-    } catch {
-      setResult({ valid: false, reason: "Verification failed", caveats: [] });
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : "Verification failed";
+      setResult({ valid: false, reason, caveats: [] });
     } finally {
       setLoading(false);
     }
@@ -334,7 +306,7 @@ function DelegationVerifier() {
             value={tokenInput}
             onChange={(e) => setTokenInput(e.target.value)}
             className="font-mono text-[12px]"
-            placeholder="location|identifier|signature"
+            placeholder='{"location": ..., "caveats": [...], "signature": ...}'
           />
         </div>
 
@@ -359,9 +331,11 @@ function DelegationVerifier() {
           >
             <div className="font-bold flex items-center gap-1.5 mb-1">
               {result.valid ? <ShieldCheck size={13} /> : <Lock size={13} />}
-              {result.valid ? "VALID: Non-amplified signature confirmed" : "INVALID TOKEN"}
+              {result.valid ? "VALID: issued by this workspace, unchanged" : "INVALID TOKEN"}
             </div>
-            <div className="text-[11px] opacity-90">{result.reason}</div>
+            <div className="text-[11px] opacity-90">
+              {result.valid ? result.caveats.join(", ") : result.reason}
+            </div>
           </div>
         )}
       </div>

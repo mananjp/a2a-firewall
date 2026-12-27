@@ -17,6 +17,7 @@ from sqlalchemy import case, desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from a2a_firewall.api.deps import get_current_workspace
+from a2a_firewall.core.audit_logger import add_audit_entry, changes
 from a2a_firewall.db.database import get_db
 from a2a_firewall.db.models import (
     RuleToMitreTechnique,
@@ -197,7 +198,7 @@ class SOCAlertUpdate(BaseModel):
 
 @router.patch("/alerts/{alert_id}")
 async def update_soc_alert(
-    alert_id: str,
+    alert_id: uuid.UUID,
     body: SOCAlertUpdate,
     ws: Workspace = Depends(get_current_workspace),
     db: AsyncSession = Depends(get_db),
@@ -205,7 +206,7 @@ async def update_soc_alert(
     """Acknowledge / assign / resolve a SOC alert."""
     result = await db.execute(
         select(SOCAlert).where(
-            SOCAlert.id == uuid.UUID(alert_id),
+            SOCAlert.id == alert_id,
             SOCAlert.workspace_id == ws.id,
         )
     )
@@ -213,6 +214,7 @@ async def update_soc_alert(
     if not alert:
         raise HTTPException(404, "Alert not found")
 
+    before = {"status": alert.status, "assigned_analyst": alert.assigned_analyst}
     valid_statuses = {"new", "acknowledged", "investigating", "resolved", "false_positive"}
     if body.status is not None:
         if body.status not in valid_statuses:
@@ -222,6 +224,17 @@ async def update_soc_alert(
     if body.assigned_analyst is not None:
         alert.assigned_analyst = body.assigned_analyst
 
+    diff = changes(before, {"status": alert.status, "assigned_analyst": alert.assigned_analyst})
+    if diff:
+        add_audit_entry(
+            db,
+            ws,
+            "alert.updated",
+            "alert",
+            alert.id,
+            f"Updated the alert '{alert.title}'",
+            diff,
+        )
     await db.commit()
     await db.refresh(alert)
 

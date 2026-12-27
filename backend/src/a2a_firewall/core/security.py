@@ -2,8 +2,13 @@ from __future__ import annotations
 
 import hashlib
 import secrets
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING
 
 from a2a_firewall.core.config import settings
+
+if TYPE_CHECKING:
+    from a2a_firewall.db.models import Workspace
 
 
 def hash_api_key(raw_key: str) -> str:
@@ -13,6 +18,13 @@ def hash_api_key(raw_key: str) -> str:
 def generate_api_key(prefix: str = "agt") -> tuple[str, str]:
     raw = f"{prefix}_{secrets.token_urlsafe(32)}"
     return raw, hash_api_key(raw)
+
+
+def replace_workspace_key(ws: Workspace) -> str:
+    """Give a workspace a new key and return it. The old one stops working on commit."""
+    raw, ws.api_key_hash = generate_api_key("ws")
+    ws.api_key_created_at = datetime.now(UTC)
+    return raw
 
 
 def derive_workspace_signing_seed(workspace_id: str) -> bytes:

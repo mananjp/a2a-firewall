@@ -1,7 +1,7 @@
 "use client";
 
-import { useState, useCallback } from "react";
-import { audit, demo, enterpriseAudit } from "@/lib/api";
+import { useState, useCallback, useMemo } from "react";
+import { audit, demo, enterpriseAudit, type AuditLogFilters } from "@/lib/api";
 import type { AuditChainExport, TaskAuditChain } from "@/lib/api";
 import { usePolling } from "@/hooks/use-polling";
 import { LoadError } from "@/components/ui/load-error";
@@ -12,6 +12,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { EmptyState } from "@/components/ui/empty-state";
 import { TableSkeleton } from "@/components/ui/skeleton";
+import { useToast } from "@/components/ui/toast";
 import {
   GitFork,
   Download,
@@ -34,7 +35,42 @@ import {
 } from "lucide-react";
 import { motion } from "framer-motion";
 
+const CATEGORIES = [
+  ["", "All changes"],
+  ["auth", "Sign-ins and passwords"],
+  ["agent", "Agents"],
+  ["policy", "Policies"],
+  ["review", "Reviews"],
+  ["workspace", "Workspace settings and key"],
+  ["api_key", "API keys"],
+  ["rbac", "Members and roles"],
+  ["scim", "Automatic user provisioning (SCIM)"],
+  ["network", "Network access"],
+  ["llm", "LLM provider"],
+  ["dlp", "Data protection"],
+  ["compliance", "Compliance rules"],
+  ["schema", "Message schemas"],
+  ["delegation", "Delegation tokens"],
+  ["violation", "Violations"],
+  ["alert", "Alerts"],
+  ["workflow", "Workflows"],
+  ["threat_feed", "Threat feeds"],
+  ["threat_intel", "Threat intelligence"],
+  ["retention", "Data retention"],
+  ["spend", "Spend limits"],
+  ["billing", "Plan"],
+];
+const EXPORT_LIMIT = 50_000;
+const FILTER_STYLE =
+  "bg-surface-elevated border border-hairline rounded-lg px-3 py-2 text-xs text-ink-primary font-sans focus:outline-none focus:border-accent";
+
+/** A day in the reader's own time zone, as the server wants it. */
+function dayEdge(date: string, time: string): string | undefined {
+  return date ? new Date(`${date}T${time}`).toISOString() : undefined;
+}
+
 export default function AuditPage() {
+  const { toast } = useToast();
   const [activeTab, setActiveTab] = useState<"system" | "delegation">("system");
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [selectedLogDiff, setSelectedLogDiff] = useState<EnterpriseAuditLogItem | null>(null);
@@ -43,7 +79,18 @@ export default function AuditPage() {
 
   // System audit filters
   const [searchTerm, setSearchTerm] = useState("");
-  const [actionFilter, setActionFilter] = useState("");
+  const [category, setCategory] = useState("");
+  const [fromDay, setFromDay] = useState("");
+  const [toDay, setToDay] = useState("");
+  const filters = useMemo<AuditLogFilters>(
+    () => ({
+      search: searchTerm,
+      category,
+      from: dayEdge(fromDay, "00:00:00"),
+      to: dayEdge(toDay, "23:59:59.999"),
+    }),
+    [searchTerm, category, fromDay, toDay]
+  );
 
   const {
     data: systemAuditData,
@@ -51,15 +98,7 @@ export default function AuditPage() {
     error: systemAuditError,
     refresh: refreshSystemAudit,
   } = usePolling<{ workspace_id: string; total: number; count: number; logs: EnterpriseAuditLogItem[] }>(
-    useCallback(
-      (_signal) =>
-        enterpriseAudit.logs({
-          search: searchTerm || undefined,
-          action: actionFilter || undefined,
-          limit: 100,
-        }),
-      [searchTerm, actionFilter]
-    ),
+    useCallback((_signal) => enterpriseAudit.logs(filters), [filters]),
     5000
   );
 
@@ -73,14 +112,28 @@ export default function AuditPage() {
     5000
   );
 
-  function handleDownloadDelegationCsv() {
-    const url = audit.exportCsvUrl(100);
-    window.open(url, "_blank");
+  async function handleDownload(save: () => Promise<unknown>) {
+    try {
+      await save();
+    } catch (err) {
+      toast({
+        title: "Could not export the file",
+        description: err instanceof Error ? err.message : "Unknown error",
+        variant: "error",
+      });
+    }
   }
 
-  function handleDownloadSystemAuditCsv() {
-    const url = enterpriseAudit.exportCsvUrl(500);
-    window.open(url, "_blank");
+  async function exportSystemAudit() {
+    const total = await enterpriseAudit.exportCsv(filters, EXPORT_LIMIT);
+    if (total && total > EXPORT_LIMIT) {
+      toast({
+        title: `Only the newest ${EXPORT_LIMIT.toLocaleString()} of ${total.toLocaleString()} entries were exported`,
+        description: "Choose a shorter period to get the rest.",
+        variant: "warning",
+        duration: 15000,
+      });
+    }
   }
 
   async function handleSeedDemo() {
@@ -103,12 +156,12 @@ export default function AuditPage() {
         <PageHeader
           eyebrow="Compliance & Governance"
           title="Enterprise Audit Logs &amp; Lineage"
-          description="Complete immutable audit trail of administrative actions, policy edits, security thresholds, and cryptographic agent delegation hops."
+          description="Who changed what in this workspace, when and from where, and the signed delegation chain of every task."
         />
         <div className="flex items-center gap-2">
           {activeTab === "system" ? (
             <Button
-              onClick={handleDownloadSystemAuditCsv}
+              onClick={() => handleDownload(exportSystemAudit)}
               variant="outline"
               size="sm"
               className="gap-2 font-mono text-[12px]"
@@ -129,7 +182,7 @@ export default function AuditPage() {
                 {seeding ? "Simulating..." : "Generate Demo Chain"}
               </Button>
               <Button
-                onClick={handleDownloadDelegationCsv}
+                onClick={() => handleDownload(() => audit.exportCsv())}
                 variant="outline"
                 size="sm"
                 className="gap-2 font-mono text-[12px]"
@@ -189,17 +242,33 @@ export default function AuditPage() {
               />
             </div>
             <select
-              value={actionFilter}
-              onChange={(e) => setActionFilter(e.target.value)}
-              className="bg-surface-elevated border border-hairline rounded-lg px-3 py-2 text-xs text-ink-primary font-sans focus:outline-none focus:border-accent"
+              aria-label="Kind of change"
+              value={category}
+              onChange={(e) => setCategory(e.target.value)}
+              className={FILTER_STYLE}
             >
-              <option value="">All Actions</option>
-              <option value="spend.workspace_limit_updated">Spend Limits Updated</option>
-              <option value="rbac.member_added">Member Added</option>
-              <option value="network.ip_allowlist_added">IP Allowlist Modified</option>
-              <option value="retention.policy_updated">Retention Policy Updated</option>
-              <option value="scim.user_provisioned">SCIM User Provisioned</option>
+              {CATEGORIES.map(([value, label]) => (
+                <option key={value} value={value}>
+                  {label}
+                </option>
+              ))}
             </select>
+            <input
+              type="date"
+              aria-label="From day"
+              value={fromDay}
+              max={toDay || undefined}
+              onChange={(e) => setFromDay(e.target.value)}
+              className={FILTER_STYLE}
+            />
+            <input
+              type="date"
+              aria-label="To day"
+              value={toDay}
+              min={fromDay || undefined}
+              onChange={(e) => setToDay(e.target.value)}
+              className={FILTER_STYLE}
+            />
           </div>
 
           <Card className="material-base overflow-hidden">
@@ -245,21 +314,23 @@ export default function AuditPage() {
                         <td className="py-3 px-4 font-mono text-ink-muted text-[11px]">
                           {log.entity_type} {log.entity_id ? `(#${log.entity_id.slice(0, 8)})` : ""}
                         </td>
-                        <td className="py-3 px-4 text-ink-primary max-w-xs truncate">
+                        <td className="py-3 px-4 text-ink-primary min-w-56 max-w-sm">
                           {log.description || "-"}
                         </td>
                         <td className="py-3 px-4 font-mono text-ink-muted text-[11px]">
-                          {log.ip_address || "internal"}
+                          {log.ip_address || "—"}
                         </td>
                         <td className="py-3 px-4 text-right">
-                          <Button
-                            variant="ghost"
-                            size="xs"
-                            onClick={() => setSelectedLogDiff(log)}
-                            className="text-xs text-accent hover:text-accent font-medium gap-1"
-                          >
-                            <Eye size={12} /> Diff
-                          </Button>
+                          {Object.keys(log.diff ?? {}).length > 0 && (
+                            <Button
+                              variant="ghost"
+                              size="xs"
+                              onClick={() => setSelectedLogDiff(log)}
+                              className="text-xs text-accent hover:text-accent font-medium gap-1"
+                            >
+                              <Eye size={12} /> Changes
+                            </Button>
+                          )}
                         </td>
                       </tr>
                     ))
@@ -268,9 +339,9 @@ export default function AuditPage() {
                       <td colSpan={7} className="py-10 text-center text-ink-muted">
                         <div className="flex flex-col items-center gap-2">
                           <ShieldCheck size={28} className="text-emerald-400 opacity-60" />
-                          <span className="font-medium text-ink-primary">No Audit Events Logged</span>
+                          <span className="font-medium text-ink-primary">No changes found</span>
                           <p className="text-xs text-ink-muted">
-                            Administrative events and governance operations are automatically written to this ledger.
+                            Every change to this workspace appears here. Try fewer filters.
                           </p>
                         </div>
                       </td>
@@ -287,7 +358,7 @@ export default function AuditPage() {
               <div className="material-elevated border border-hairline-strong rounded-2xl w-full max-w-lg p-6 shadow-2xl space-y-4">
                 <div className="flex items-center justify-between">
                   <h3 className="text-base font-bold text-ink-primary">
-                    Audit Event Payload &amp; State Diff
+                    What changed
                   </h3>
                   <Badge variant="outline" className="font-mono text-[10px]">
                     {selectedLogDiff.action}

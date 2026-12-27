@@ -9,6 +9,8 @@ from httpx import ASGITransport, AsyncClient
 os.environ["SENTRY_DISABLED"] = "true"
 os.environ["OTEL_SDK_DISABLED"] = "true"
 os.environ["TESTING"] = "1"
+# Whatever a developer has in .env
+os.environ["ALLOW_PRIVATE_URLS"] = "false"
 
 from a2a_firewall.db.database import engine  # noqa: E402
 from a2a_firewall.main import app  # noqa: E402

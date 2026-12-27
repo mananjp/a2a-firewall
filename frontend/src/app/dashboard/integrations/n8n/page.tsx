@@ -6,8 +6,9 @@ import { PageHeader } from "@/components/layout/page-header";
 import { Card, CardHeader, CardTitle, CardContent } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { useAccess } from "@/components/access";
 import { useApiKey } from "@/hooks/use-api-key";
-import { firewall, dlpApi, stats } from "@/lib/api";
+import { demo, firewall, dlpApi } from "@/lib/api";
 import {
   Workflow,
   ShieldCheck,
@@ -100,12 +101,13 @@ const MILESTONE_TESTS: MilestoneTestCase[] = [
     route: "POST /v1/firewall/inspect-response",
     description: "Inspects external tool results or scraped responses before agent context consumption.",
     inputPayload:
-      "Customer record found: John Doe, Email: john.doe@example.com, SSN: 123-45-6789, Phone: 555-0199.",
-    expectedOutcome: "Detects sensitive entities and returns sanitized text with [REDACTED_EMAIL] and [REDACTED_SSN].",
+      "Customer record found: John Doe, Email: john.doe@example.com, Phone: 555-0199.",
+    expectedOutcome:
+      "Returns the text with [REDACTED:email] and [REDACTED:phone]. An answer with an SSN, card, Aadhaar or bank account number is blocked.",
     verifiedEvidence: {
       decision: "ALLOW (SANITIZED)",
-      riskScore: 0.15,
-      details: "Sensitive identifiers masked. Downstream agent context protected from data exfiltration.",
+      riskScore: 0.0,
+      details: "Contact data is masked before the agent reads the answer.",
     },
   },
   {
@@ -124,7 +126,7 @@ const MILESTONE_TESTS: MilestoneTestCase[] = [
     verifiedEvidence: {
       decision: "ROUND-TRIP SUCCESS",
       riskScore: 0.0,
-      details: "Zero plaintext PII exposed to external models. Vault HMAC-SHA256 indexed.",
+      details: "Zero plaintext PII exposed to external models. The vault keeps the values encrypted (AES-256-GCM).",
     },
   },
 ];
@@ -159,15 +161,9 @@ const TEMPLATES = [
               "type": "string"
             },
             {
-              "id": "workspace-id",
-              "name": "workspace_id",
-              "value": "d45a269f-5c4c-4e90-8ad7-af0d267b6862",
-              "type": "string"
-            },
-            {
-              "id": "agent-id",
-              "name": "agent_id",
-              "value": "424e447e-77eb-42a8-8a8f-eb1caefa2459",
+              "id": "receiver",
+              "name": "receiver",
+              "value": "llm",
               "type": "string"
             }
           ]
@@ -198,7 +194,7 @@ const TEMPLATES = [
         },
         "sendBody": true,
         "specifyBody": "json",
-        "jsonBody": "={\\n  \\"task_id\\": \\"{{ $execution.id }}-{{ $itemIndex }}\\",\\n  \\"receiver_agent_id\\": \\"{{ $json.agent_id }}\\",\\n  \\"task_type\\": \\"llm_call\\",\\n  \\"schema_version\\": \\"v1\\",\\n  \\"payload\\": {\\n    \\"prompt\\": \\"{{ $json.prompt }}\\"\\n  },\\n  \\"metadata\\": {\\n    \\"source\\": \\"n8n-cloud\\",\\n    \\"execution_id\\": \\"{{ $execution.id }}\\"\\n  }\\n}"
+        "jsonBody": "={{ JSON.stringify({ receiver_agent_id: $json.receiver, task_type: 'llm_call', payload: { prompt: $json.prompt }, metadata: { source: 'n8n-cloud', execution_id: $execution.id } }) }}"
       },
       "id": "http-guard-inspect",
       "name": "A2A Firewall Pre-Execution Guard (HTTP)",
@@ -242,7 +238,7 @@ const TEMPLATES = [
             {
               "id": "simulated-result",
               "name": "tool_output",
-              "value": "Customer query result: User Alice Smith, SSN: 123-45-6789, Email: alice@example.com, Phone: 555-0199.",
+              "value": "Customer query result: User Alice Smith, Email: alice@example.com, Phone: 555-0199.",
               "type": "string"
             }
           ]
@@ -273,7 +269,7 @@ const TEMPLATES = [
         },
         "sendBody": true,
         "specifyBody": "json",
-        "jsonBody": "={\\n  \\"response_body\\": \\"{{ $json.tool_output }}\\",\\n  \\"context\\": \\"tool_result\\",\\n  \\"redact_pii\\": true\\n}"
+        "jsonBody": "={{ JSON.stringify({ response_body: $json.tool_output, context: 'tool_result', redact_pii: true }) }}"
       },
       "id": "http-sanitize-response",
       "name": "A2A Post-Execution Response Sanitizer",
@@ -294,7 +290,7 @@ const TEMPLATES = [
             {
               "id": "incident-details",
               "name": "details",
-              "value": "Threat intercepted by A2A Firewall. Evidence: {{ $json.evidence_id }}",
+              "value": "=Threat intercepted by A2A Firewall. Evidence: {{ $json.evidence_id }}",
               "type": "string"
             }
           ]
@@ -414,7 +410,7 @@ const TEMPLATES = [
       "parameters": {
         "taskType": "llm_call",
         "receiverAgentId": "openai:gpt-4o",
-        "payloadJson": "={\\n  \\"prompt\\": \\"{{ $json.prompt }}\\"\\n}",
+        "payloadJson": "={{ JSON.stringify({ prompt: $json.prompt, role: $json.system_role }) }}",
         "options": {
           "failMode": "closed",
           "declaredIntent": "Analyze corporate financials"
@@ -465,14 +461,17 @@ const TEMPLATES = [
 ];
 
 export default function N8nIntegrationPage() {
-  const { apiKey } = useApiKey();
+  const { workspaceKey } = useApiKey();
+  const { workspace, can } = useAccess();
   const [activeTab, setActiveTab] = useState<"proof" | "config" | "sandbox" | "templates">("proof");
 
   // Config tab state
   const [deployType, setDeployType] = useState<"cloud" | "self-hosted">("cloud");
-  const [firewallUrl, setFirewallUrl] = useState("https://a2a-firewall1.onrender.com");
-  const [workspaceId, setWorkspaceId] = useState("d45a269f-5c4c-4e90-8ad7-af0d267b6862");
-  const [agentId, setAgentId] = useState("424e447e-77eb-42a8-8a8f-eb1caefa2459");
+  const [firewallUrl, setFirewallUrl] = useState(
+    process.env.NEXT_PUBLIC_API_URL || "https://a2a-firewall1.onrender.com"
+  );
+  const workspaceId = workspace?.id ?? "";
+  const [agentId, setAgentId] = useState("llm");
   const [showApiKey, setShowApiKey] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
@@ -514,7 +513,7 @@ export default function N8nIntegrationPage() {
       );
     } else if (scenario === "sanitize") {
       setSandboxPrompt(
-        "Customer record found: John Doe, Email: john.doe@example.com, SSN: 123-45-6789, Phone: 555-0199."
+        "Customer record found: John Doe, Email: john.doe@example.com, Phone: 555-0199."
       );
     } else if (scenario === "dlp") {
       setSandboxPrompt(
@@ -531,13 +530,7 @@ export default function N8nIntegrationPage() {
 
     try {
       if (testScenario === "benign" || testScenario === "injection") {
-        const res = await firewall.inspect({
-          task_id: `n8n-ui-test-${Date.now()}`,
-          receiver_agent_id: agentId || "424e447e-77eb-42a8-8a8f-eb1caefa2459",
-          task_type: "llm_call",
-          payload: { prompt: sandboxPrompt },
-          metadata: { source: "n8n-dashboard-sandbox" },
-        });
+        const res = await demo.run("custom", sandboxPrompt);
         setSandboxResult(res as unknown as Record<string, unknown>);
       } else if (testScenario === "sanitize") {
         const res = await firewall.inspectResponse({
@@ -560,7 +553,7 @@ export default function N8nIntegrationPage() {
       setSandboxLatency(Math.round(end - start));
       setSandboxRunning(false);
     }
-  }, [testScenario, sandboxPrompt, agentId]);
+  }, [testScenario, sandboxPrompt]);
 
   const currentTemplate = useMemo(
     () => TEMPLATES.find((t) => t.id === selectedTemplate) || TEMPLATES[0],
@@ -909,8 +902,8 @@ export default function N8nIntegrationPage() {
                     <input
                       type="text"
                       value={workspaceId}
-                      onChange={(e) => setWorkspaceId(e.target.value)}
-                      className="w-full text-xs font-mono px-3 py-2 rounded-lg bg-surface border border-hairline focus:border-accent focus:outline-none"
+                      readOnly
+                      className="w-full text-xs font-mono px-3 py-2 rounded-lg bg-surface-sunken border border-hairline text-ink-muted"
                     />
                     <Button
                       variant="outline"
@@ -925,13 +918,14 @@ export default function N8nIntegrationPage() {
 
                 <div>
                   <label className="text-[11px] font-mono uppercase text-ink-muted font-bold block mb-1.5">
-                    Agent ID (Receiver / Workflow Actor)
+                    Receiver (ID or Name of an Agent)
                   </label>
                   <div className="flex items-center gap-2">
                     <input
                       type="text"
                       value={agentId}
                       onChange={(e) => setAgentId(e.target.value)}
+                      placeholder="llm"
                       className="w-full text-xs font-mono px-3 py-2 rounded-lg bg-surface border border-hairline focus:border-accent focus:outline-none"
                     />
                     <Button
@@ -947,33 +941,47 @@ export default function N8nIntegrationPage() {
 
                 <div>
                   <label className="text-[11px] font-mono uppercase text-ink-muted font-bold block mb-1.5">
-                    Workspace API Key (Bearer Token)
+                    API Key (Bearer Token)
                   </label>
-                  <div className="flex items-center gap-2">
-                    <input
-                      type={showApiKey ? "text" : "password"}
-                      value={apiKey || "agt_live_prod_sample_key_9941a"}
-                      readOnly
-                      className="w-full text-xs font-mono px-3 py-2 rounded-lg bg-surface-sunken border border-hairline text-ink-muted"
-                    />
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      onClick={() => setShowApiKey(!showApiKey)}
-                      className="shrink-0"
-                      title={showApiKey ? "Hide key" : "Show key"}
+                  {workspaceKey ? (
+                    <div className="flex items-center gap-2">
+                      <input
+                        type={showApiKey ? "text" : "password"}
+                        value={workspaceKey}
+                        readOnly
+                        className="w-full text-xs font-mono px-3 py-2 rounded-lg bg-surface-sunken border border-hairline text-ink-muted"
+                      />
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        onClick={() => setShowApiKey(!showApiKey)}
+                        className="shrink-0"
+                        title={showApiKey ? "Hide key" : "Show key"}
+                      >
+                        {showApiKey ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                      </Button>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        onClick={() => copyToClipboard(workspaceKey, "key")}
+                        className="shrink-0"
+                      >
+                        {copiedKey === "key" ? <Check className="h-3.5 w-3.5 text-allow" /> : <Copy className="h-3.5 w-3.5" />}
+                      </Button>
+                    </div>
+                  ) : can("keys:manage") ? (
+                    <Link
+                      href="/dashboard/api-keys"
+                      className="inline-flex items-center gap-1.5 py-2 font-medium text-accent hover:underline"
                     >
-                      {showApiKey ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
-                    </Button>
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      onClick={() => copyToClipboard(apiKey || "agt_live_prod_sample_key_9941a", "key")}
-                      className="shrink-0"
-                    >
-                      {copiedKey === "key" ? <Check className="h-3.5 w-3.5 text-allow" /> : <Copy className="h-3.5 w-3.5" />}
-                    </Button>
-                  </div>
+                      Create a key for n8n on the API Keys page
+                      <ArrowRight className="h-3.5 w-3.5" />
+                    </Link>
+                  ) : (
+                    <p className="py-2 text-ink-muted">
+                      Ask a workspace administrator to create an API key for n8n.
+                    </p>
+                  )}
                 </div>
               </div>
             </CardContent>
@@ -991,6 +999,11 @@ export default function N8nIntegrationPage() {
               <CardContent className="space-y-4 text-xs">
                 <ol className="list-decimal list-inside space-y-3 text-ink-muted">
                   <li>
+                    On the <strong>Agents</strong> page here, register an agent <code>n8n</code> for your
+                    workflows and an agent <code>{agentId || "llm"}</code> that stands for the model. Allow the
+                    first to send <code>llm_call</code> to the second, and use its API key below.
+                  </li>
+                  <li>
                     <strong className="text-ink-primary">In n8n Cloud</strong>, add an{" "}
                     <strong>HTTP Request</strong> node immediately preceding your LLM or Tool Execution.
                   </li>
@@ -1003,25 +1016,19 @@ export default function N8nIntegrationPage() {
                   <li>
                     Under <strong>Send Headers</strong>, add:
                     <div className="mt-1 p-2 rounded bg-surface-sunken font-mono text-[11px] space-y-0.5">
-                      <div>Authorization: Bearer &lt;YOUR_API_KEY&gt;</div>
+                      <div>Authorization: Bearer &lt;API key of the agent n8n&gt;</div>
                       <div>Content-Type: application/json</div>
                     </div>
                   </li>
                   <li>
-                    Set <strong>JSON Body</strong> to:
+                    Set the <strong>JSON Body</strong> to this expression:
                     <pre className="mt-1 p-2.5 rounded bg-surface-sunken font-mono text-[11px] overflow-x-auto text-ink-secondary">
-{`{
-  "task_id": "={{ $execution.id }}-{{ $itemIndex }}",
-  "receiver_agent_id": "${agentId}",
-  "task_type": "llm_call",
-  "payload": {
-    "prompt": "={{ $json.prompt }}"
-  },
-  "metadata": {
-    "source": "n8n-cloud",
-    "workflow_id": "={{ $workflow.id }}"
-  }
-}`}
+{`{{ JSON.stringify({
+  receiver_agent_id: "${agentId}",
+  task_type: "llm_call",
+  payload: { prompt: $json.prompt },
+  metadata: { source: "n8n-cloud", workflow_id: $workflow.id }
+}) }}`}
                     </pre>
                   </li>
                   <li>
@@ -1156,7 +1163,7 @@ export default function N8nIntegrationPage() {
                       ? "/v1/firewall/inspect-response"
                       : testScenario === "dlp"
                       ? "/v1/dlp/tokenize"
-                      : "/v1/firewall/inspect"}
+                      : "/v1/demo/run (checks as in /v1/firewall/inspect)"}
                   </div>
                   <Button
                     variant="primary"

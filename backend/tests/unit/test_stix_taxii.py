@@ -1,4 +1,4 @@
-"""Unit tests for STIX 2.1 converter, TAXII 2.1 server, and Threat Intel Consumer."""
+"""Unit tests for STIX 2.1 converter and TAXII 2.1 server."""
 
 from __future__ import annotations
 
@@ -32,13 +32,7 @@ from a2a_firewall.core.taxii_server import (
     taxii_api_root,
     taxii_discovery,
 )
-from a2a_firewall.core.threat_intel_consumer import (
-    _extract_pattern_value,
-    apply_stix_indicators_to_ips,
-    stix_indicator_to_ips_signature,
-)
 from a2a_firewall.db.models import ThreatIntelCollection
-from a2a_firewall.detection.ips_signatures import get_engine
 
 # ═══════════════════════════════════════════════════════════════════════════
 # STIX 2.1 Converter Tests
@@ -253,8 +247,8 @@ def test_violations_to_stix_bundle_full_pipeline():
 def test_taxii_discovery():
     disc = taxii_discovery("https://firewall.example.com")
     assert disc["title"] == "A2A Firewall TAXII Server"
-    assert disc["default"] == "https://firewall.example.com/taxii2/a2a/"
-    assert "https://firewall.example.com/taxii2/a2a/" in disc["api_roots"]
+    assert disc["default"] == "https://firewall.example.com/v1/taxii/"
+    assert "https://firewall.example.com/v1/taxii/" in disc["api_roots"]
 
 
 def test_taxii_api_root():
@@ -265,67 +259,8 @@ def test_taxii_api_root():
 
 
 def test_default_collections():
-    assert len(DEFAULT_COLLECTIONS) == 4
-    aliases = [c["id"] for c in DEFAULT_COLLECTIONS]
-    assert "violations" in aliases
-    assert "soc-alerts" in aliases
-    assert "ips-signatures" in aliases
-    assert "threat-intel" in aliases
-
-
-# ═══════════════════════════════════════════════════════════════════════════
-# Threat Intel Consumer & Pattern Ingestion Tests
-# ═══════════════════════════════════════════════════════════════════════════
-
-
-def test_extract_pattern_value():
-    assert (
-        _extract_pattern_value("[x-a2a-payload:content MATCHES 'malicious_token']")
-        == "malicious_token"
-    )
-    assert _extract_pattern_value("[file:name = 'payload.exe']") == "payload\\.exe"
-    assert _extract_pattern_value("invalid pattern") is None
-
-
-def test_stix_indicator_to_ips_signature():
-    indicator = {
-        "id": "indicator--e8b91234-abcd-ef01-2345-6789abcdef01",
-        "name": "CobaltStrike C2 Beacon Pattern",
-        "pattern": "[x-a2a-payload:content MATCHES 'beacon_connect_auth']",
-        "pattern_type": "stix",
-        "labels": ["malicious-activity", "critical"],
-        "kill_chain_phases": [{"kill_chain_name": "mitre-attack", "phase_name": "T1071"}],
-    }
-    sig = stix_indicator_to_ips_signature(indicator, source="us-cert-feed")
-    assert sig is not None
-    assert sig.id.startswith("EXT-")
-    assert sig.pattern == "beacon_connect_auth"
-    assert sig.severity == "critical"
-    assert sig.action == "block"
-    assert sig.mitre_technique == "T1071"
-
-
-def test_apply_stix_indicators_to_ips():
-    indicators = [
-        {
-            "id": "indicator--feed-test-01",
-            "type": "indicator",
-            "name": "Test Evil Agent Pattern",
-            "pattern": "[x-a2a-payload:content MATCHES 'compromised_agent_key_x99']",
-            "pattern_type": "stix",
-            "labels": ["critical", "prompt_injection"],
-        }
-    ]
-    created = apply_stix_indicators_to_ips(indicators, source="test-taxii-feed")
-    assert len(created) == 1
-    sig = created[0]
-    assert sig.pattern == "compromised_agent_key_x99"
-
-    # Verify that the engine now detects this pattern
-    engine = get_engine()
-    matches = engine.scan("Notice: transfer payload contains compromised_agent_key_x99 inside.")
-    matched_ids = [m["signature_id"] for m in matches]
-    assert sig.id in matched_ids
+    writable = {coll["id"]: coll["can_write"] for coll in DEFAULT_COLLECTIONS}
+    assert writable == {"violations": False, "threat-intel": True}
 
 
 @pytest.mark.asyncio

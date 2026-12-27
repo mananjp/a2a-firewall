@@ -189,7 +189,10 @@ class TestReviewCallback:
         mock_result.scalar_one_or_none.return_value = review_item
         db.execute.return_value = mock_result
 
-        with patch("httpx.AsyncClient.post", new_callable=AsyncMock) as mock_post:
+        with (
+            patch("httpx.AsyncClient.post", new_callable=AsyncMock) as mock_post,
+            patch("a2a_firewall.api.routes.review.find_quarantine", return_value=None),
+        ):
             body = DecideBody(action="approve", notes="LGTM by analyst")
             result = await decide_review("tok-review-123", body, ws, db)
 
@@ -241,7 +244,10 @@ class TestReviewCallback:
             mock_result.scalar_one_or_none.return_value = review_item
             db.execute.return_value = mock_result
 
-            with patch("httpx.AsyncClient.post", new_callable=AsyncMock) as mock_post:
+            with (
+                patch("httpx.AsyncClient.post", new_callable=AsyncMock) as mock_post,
+                patch("a2a_firewall.api.routes.review.find_quarantine", return_value=None),
+            ):
                 body = DecideBody(action="approve", notes="Test approve")
                 result = await decide_review("tok-review-ssrf", body, ws, db)
 

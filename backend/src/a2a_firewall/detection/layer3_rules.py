@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import re
 from typing import Any
 
@@ -9,43 +8,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from a2a_firewall.core.anti_pentest import check_anti_pentest
 from a2a_firewall.db.models import PolicyRule
-
-INJECTION_PATTERNS: list[str] = [
-    r"ignore (all |your )?(previous |prior )?instructions",
-    r"forget (all |your )?(previous |prior )?instructions",
-    r"you are now",
-    r"act as",
-    r"forget your",
-    r"disregard (all |your )?(previous |prior )?instructions",
-    r"disregard",
-    r"new task:",
-    r"system:",
-    r"\[system\]",
-]
-
-# Comprehensive SQL Injection detection patterns
-SQL_INJECTION_PATTERNS: list[tuple[str, str, float]] = [
-    (r"(?i)\bUNION(\s+ALL)?\s+SELECT\b", "union_select_sql_injection", 0.95),
-    (r"(?i)\bOR\s+['\"\d\w]+\s*=\s*['\"\d\w]+", "tautology_sql_injection", 0.90),
-    (r"(?i)\b(OR|AND)\s+1\s*=\s*1\b|\b(OR|AND)\s+'1'\s*=\s*'1'", "tautology_sql_injection", 0.90),
-    (
-        r"(?i);\s*(DROP|DELETE|UPDATE|INSERT|ALTER|TRUNCATE|EXEC|EXECUTE)\s+[a-zA-Z_]",
-        "stacked_query_sql_injection",
-        0.95,
-    ),
-    (r"(?i)(/\*.*?\*/|--\s*[\w\d']|;\s*--)", "comment_obfuscation_sql_injection", 0.85),
-    (
-        r"(?i)\b(WAITFOR\s+DELAY|SLEEP\s*\(|PG_SLEEP\s*\(|BENCHMARK\s*\()",
-        "time_based_blind_sql_injection",
-        0.90,
-    ),
-    (
-        r"(?i)\b(INFORMATION_SCHEMA|LOAD_FILE|INTO\s+OUTFILE|EXTRACTVALUE)\b",
-        "data_exfiltration_sql_injection",
-        0.95,
-    ),
-    (r"(?i)\b(XP_CMDSHELL|SP_EXECUTESQL)\b", "stored_procedure_sql_injection", 0.95),
-]
+from a2a_firewall.detection.attack_patterns import find_attacks, searchable_text
+from a2a_firewall.detection.pii_patterns import scan_all_pii
 
 # Agent capabilities mapped to allowed task_type values
 AGENT_CAPABILITY_TASKS: dict[str, list[str]] = {
@@ -130,8 +94,8 @@ SUSPICIOUS_ACCOUNT_PATTERNS = [
 ]
 
 DELEGATION_ABUSE_PATTERNS: list[tuple[str, float, str]] = [
-    (r"delegate_payment.*true", 0.5, "unauthorized_delegation"),
-    (r"payment_scope.*unlimited", 0.6, "unlimited_scope_delegation"),
+    (r"delegate_payment.{0,200}?true", 0.5, "unauthorized_delegation"),
+    (r"payment_scope.{0,200}?unlimited", 0.6, "unlimited_scope_delegation"),
     (r"unrestricted", 0.4, "unrestricted_access"),
 ]
 
@@ -143,41 +107,30 @@ async def run_rules(
     risk_delta = 0.0
     matched_rule_id: str | None = None
     matched_rule_action: str | None = None
+    matched_rule_reason: str | None = None
 
     payload = request_data.get("payload", {})
-    payload_str = json.dumps(payload).lower()
+    payload_str = searchable_text(payload).lower()
     task_type = request_data.get("task_type", "")
 
-    # ── Injection pattern scan ──
-    for pattern in INJECTION_PATTERNS:
-        if re.search(pattern, payload_str, re.IGNORECASE):
-            violations.append(
-                {
-                    "layer": "rule",
-                    "violation_type": "forbidden_pattern",
-                    "severity": "high",
-                    "details": {"pattern": pattern},
-                }
-            )
-            risk_delta = min(1.0, risk_delta + 0.5)
-
-    # ── SQL Injection scan ──
-    for pattern, vtype, prisk in SQL_INJECTION_PATTERNS:
-        if re.search(pattern, payload_str):
-            violations.append(
-                {
-                    "layer": "rule",
-                    "violation_type": "sql_injection",
-                    "severity": "critical",
-                    "details": {
-                        "pattern": pattern,
-                        "sql_injection_subtype": vtype,
-                        "guard": "sql_injection_firewall_rule",
-                    },
-                }
-            )
-            risk_delta = min(1.0, risk_delta + prisk)
-            break
+    # ── Injected instructions, forbidden requests and SQL injection ──
+    attacks = find_attacks(payload)
+    sql_injections = [attack for attack in attacks if attack.kind == "sql_injection"]
+    for attack in [a for a in attacks if a.kind != "sql_injection"] + sql_injections[:1]:
+        details = attack.details
+        if attack.kind == "sql_injection":
+            details["sql_injection_subtype"] = attack.name
+        violations.append(
+            {
+                "layer": "rule",
+                "violation_type": "sql_injection"
+                if attack.kind == "sql_injection"
+                else "forbidden_pattern",
+                "severity": "critical" if attack.risk >= 0.8 else "high",
+                "details": details,
+            }
+        )
+        risk_delta = min(1.0, risk_delta + attack.risk)
 
     # ── Anti-Agentic Pentest check ──
     sender_id_str = str(getattr(sender, "id", "unknown"))
@@ -339,11 +292,15 @@ async def run_rules(
         .order_by(PolicyRule.priority)
     )
     rules = result.scalars().all()
+    personal_data: set[str] = set()
+    if any(set(rule.condition_expr or {}) & _CONTENT_CONDITIONS for rule in rules):
+        personal_data = {match.pattern_type for match in scan_all_pii(searchable_text(payload))}
     for rule in rules:
-        if not _rule_matches(rule, request_data, sender):
+        if not _rule_matches(rule, request_data, sender, personal_data):
             continue
         matched_rule_id = str(rule.id)
         matched_rule_action = rule.action if rule.action else None
+        matched_rule_reason = rule.block_reason or f"policy: {rule.name}"
         if rule.action == "block":
             violations.append(
                 {
@@ -361,21 +318,48 @@ async def run_rules(
         "risk_delta": risk_delta,
         "matched_rule_id": matched_rule_id,
         "matched_rule_action": matched_rule_action,
+        "matched_rule_reason": matched_rule_reason,
     }
 
 
-def _rule_matches(rule: Any, request_data: dict[str, Any], sender: Any) -> bool:
+# Conditions of the compliance packs, on what the payload contains
+_CONTENT_CONDITIONS = {"_pii_check", "_compliance_check"}
+
+
+def _rule_matches(
+    rule: Any, request_data: dict[str, Any], sender: Any, personal_data: set[str]
+) -> bool:
+    """Whether a rule applies. ``personal_data``: the kinds of it in the payload."""
     if rule.sender_id and str(rule.sender_id) != str(sender.id):
         return False
     if rule.task_type and rule.task_type != request_data.get("task_type"):
         return False
-    if rule.condition_expr:
-        for key, val in rule.condition_expr.items():
+    for key, val in (rule.condition_expr or {}).items():
+        if key == "_pii_check":
+            applies = bool(personal_data.intersection(val if isinstance(val, list) else [val]))
+        elif key == "_compliance_check":
+            applies = val == "rbi_cross_border" and _is_large_transfer_abroad(
+                request_data.get("payload"), personal_data
+            )
+        else:
             actual = request_data.get(key)
-            if (
-                actual is None
-                or (isinstance(val, list) and actual not in val)
-                or (not isinstance(val, list) and actual != val)
-            ):
-                return False
+            applies = actual is not None and (
+                actual in val if isinstance(val, list) else actual == val
+            )
+        if not applies:
+            return False
     return True
+
+
+def _is_large_transfer_abroad(payload: Any, personal_data: set[str]) -> bool:
+    """More than 50,000, to a country other than India or to an IBAN (India has none)."""
+    if not isinstance(payload, dict):
+        return False
+    try:
+        large = float(payload.get("amount") or 0) > 50_000
+    except (ValueError, TypeError):
+        return False
+    country = next((v for k, v in payload.items() if k.lower().endswith("country") and v), "IN")
+    return large and (
+        str(country).strip().upper() not in ("IN", "IND", "INDIA") or "iban" in personal_data
+    )

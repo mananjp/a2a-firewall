@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from fastapi.testclient import TestClient
 
-from a2a_firewall.api.routes.auth import _ensure_account_and_link
+from a2a_firewall.api.routes.auth import _demo_login, _ensure_account_and_link, _signed_in
 from a2a_firewall.core.byok_crypto import encrypt_api_key
 from a2a_firewall.core.config import settings
 from a2a_firewall.core.jwt_auth import create_access_token, decode_access_token
@@ -77,7 +77,7 @@ async def test_ensure_account_and_link():
         api_key_hash="hash",
     )
 
-    account, token = await _ensure_account_and_link(
+    account = await _ensure_account_and_link(
         db=mock_db,
         email="user@example.com",
         ws=ws,
@@ -86,8 +86,10 @@ async def test_ensure_account_and_link():
 
     assert account.email == "user@example.com"
     assert account.full_name == "User"
-    assert token is not None
-    decoded = decode_access_token(token)
+    assert account.tier == "free"
+    response = _signed_in(account, ws, "Welcome")
+    assert response["api_key"] is None  # only someone who just made a workspace gets its key
+    decoded = decode_access_token(response["session_token"])
     assert decoded["email"] == "user@example.com"
     assert decoded["workspace_id"] == str(ws.id)
 
@@ -346,10 +348,8 @@ def test_api_keys_crud():
             is_revoked=False,
             created_at=datetime.now(UTC),
         )
-        mock_scalars = MagicMock()
-        mock_scalars.all.return_value = [key_record]
         mock_res = MagicMock()
-        mock_res.scalars.return_value = mock_scalars
+        mock_res.all.return_value = [(key_record, "ana@example.com")]
         mock_db.execute.return_value = mock_res
 
         resp = client.get("/v1/api-keys", headers={"Authorization": "Bearer test_ws_key"})
@@ -358,6 +358,7 @@ def test_api_keys_crud():
         assert len(keys_list) == 1
         assert keys_list[0]["name"] == "Test Key"
         assert keys_list[0]["key_prefix"] == "a2a_sk_1234...5678"
+        assert keys_list[0]["created_by"] == "ana@example.com"
 
         # 3. DELETE revoke key
         mock_res = MagicMock()
@@ -382,32 +383,28 @@ def test_api_keys_crud():
 
 @pytest.mark.asyncio
 async def test_admin_persona_granted_enterprise_tier():
-    mock_db = AsyncMock()
-    mock_db.add = MagicMock()
-    mock_account_result = MagicMock()
-    mock_account_result.scalar_one_or_none.return_value = None
-    mock_link_result = MagicMock()
-    mock_link_result.scalar_one_or_none.return_value = None
-
-    mock_db.execute.side_effect = [mock_account_result, mock_link_result]
-
     ws = Workspace(
         id=uuid.uuid4(),
         name="Admin Demo Mesh",
         admin_email="admin@a2afirewall.dev",
         api_key_hash="hash",
+        api_key_created_at=datetime.now(UTC),
     )
+    # The workspace and its agents exist; the account and its link do not
+    results = [MagicMock() for _ in range(4)]
+    for result, found in zip(results, (ws, uuid.uuid4(), None, None), strict=True):
+        result.scalar_one_or_none.return_value = found
+    mock_db = AsyncMock()
+    mock_db.add = MagicMock()
+    mock_db.execute.side_effect = results
 
-    account, token = await _ensure_account_and_link(
-        db=mock_db,
-        email="admin@a2afirewall.dev",
-        ws=ws,
-        full_name="Security Admin",
-    )
+    response = await _demo_login(mock_db, "admin@a2afirewall.dev")
 
-    assert account.email == "admin@a2afirewall.dev"
-    assert account.tier == "enterprise"
-    decoded = decode_access_token(token)
+    assert response["account"]["email"] == "admin@a2afirewall.dev"
+    assert response["account"]["tier"] == "enterprise"
+    assert response["api_key"] is None
+    assert ws.api_key_hash == "hash"  # one visitor's sign-in must not affect the others
+    decoded = decode_access_token(response["session_token"])
     assert decoded is not None
     assert decoded["tier"] == "enterprise"
 
@@ -501,6 +498,9 @@ def test_billing_demo_upgrade_endpoint(monkeypatch):
     monkeypatch.setattr(settings, "RAZORPAY_KEY_SECRET", "")
     mock_db = AsyncMock()
     mock_db.add = MagicMock()
+    owned = Workspace(id=uuid.uuid4(), name="WS", admin_email="demo@example.com", api_key_hash="x")
+    mock_db.execute.return_value = MagicMock()
+    mock_db.execute.return_value.scalars.return_value.all.return_value = [owned]
     mock_account = MagicMock(id=uuid.uuid4(), email="demo@example.com", tier="free")
 
     async def override_get_db():
@@ -525,6 +525,9 @@ def test_billing_demo_upgrade_endpoint(monkeypatch):
         assert data["status"] == "active"
         assert data["tier"] == "enterprise"
         assert mock_account.tier == "enterprise"
+        entry = mock_db.add.call_args.args[0]
+        assert (entry.workspace_id, entry.action) == (owned.id, "billing.plan_changed")
+        assert entry.diff == {"before": {"plan": "free"}, "after": {"plan": "enterprise"}}
     finally:
         app.dependency_overrides.clear()
 

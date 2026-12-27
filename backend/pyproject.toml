@@ -44,7 +44,9 @@ ignore = [
 known-first-party = ["a2a_firewall"]
 
 [tool.mypy]
-python_version = "3.11"
+# The Python of CI and the Docker images: the installed packages are the ones for it, and
+# their types can need its syntax. Ruff (target-version) checks that ours is valid for 3.11.
+python_version = "3.12"
 strict = true
 warn_return_any = true
 warn_unused_configs = true
@@ -60,7 +62,7 @@ mypy_path = "src"
 files = ["src", "tests"]
 
 [[tool.mypy.overrides]]
-module = ["groq.*", "opentelemetry.*", "jsonschema.*", "asyncpg.*"]
+module = ["groq.*", "opentelemetry.*", "jsonschema.*", "asyncpg.*", "regex.*"]
 ignore_missing_imports = true
 
 [[tool.mypy.overrides]]

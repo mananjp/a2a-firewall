@@ -170,13 +170,28 @@ def _signed(mesh: dict[str, Any], key: Ed25519PrivateKey, payload: dict[str, Any
     }
 
 
+def test_everybody_can_check_the_evidence(http: httpx.Client, mesh: dict[str, Any]) -> None:
+    _inspect(http, mesh, payload={"q": "summarise"})
+    key = http.get("/v1/identity/workspace-identity", headers=_auth(mesh["ws_key"])).json()
+    evidence = http.get("/v1/evidence", headers=_auth(mesh["ws_key"])).json()
+    assert {e["signer_public_key"] for e in evidence} == {key["root_public_key"]}
+
+
 def test_signature_enforced_over_http(http: httpx.Client, mesh: dict[str, Any]) -> None:
     key = Ed25519PrivateKey.generate()
-    r = http.post(
-        "/v1/identity/register-identity",
-        headers=_auth(mesh["agent_key"]),
-        json={"public_key": key.public_key().public_bytes_raw().hex()},
-    )
+
+    def register(api_key: str, public_key: str) -> httpx.Response:
+        return http.post(
+            "/v1/identity/register-identity",
+            headers=_auth(api_key),
+            json={"public_key": public_key},
+        )
+
+    # A key can't be replaced later. The workspace key stands for its first agent elsewhere.
+    public_key = key.public_key().public_bytes_raw().hex()
+    assert register(mesh["agent_key"], public_key[:-2]).status_code == 422
+    assert register(mesh["ws_key"], public_key).status_code == 403
+    r = register(mesh["agent_key"], public_key)
     assert r.status_code == 200, r.text
 
     good = _signed(mesh, key, {"q": "summarise"})
@@ -195,6 +210,36 @@ def test_signature_enforced_over_http(http: httpx.Client, mesh: dict[str, Any]) 
 
     tampered = _inspect(http, mesh, **{**good, "payload": {"q": "something else"}})
     assert (tampered["decision"], tampered["block_reason"]) == ("block", "message_hash_mismatch")
+
+
+def test_the_sender_is_told_why_a_message_was_stopped(
+    http: httpx.Client, mesh: dict[str, Any]
+) -> None:
+    def policy(name: str, **extra: Any) -> None:
+        r = http.post(
+            "/v1/policies",
+            headers=_auth(mesh["ws_key"]),
+            json={"priority": 5, "name": name, "task_type": name, **extra},
+        )
+        assert r.status_code == 200, r.text
+
+    def reason(**message: Any) -> tuple[str, str | None]:
+        answer = _inspect(http, mesh, **message)
+        return answer["decision"], answer["block_reason"]
+
+    policy("payment", action="block", block_reason="Payments need a ticket")
+    policy("export", action="block")
+    policy("refund", action="review", block_reason="Refunds are checked by finance")
+    ordinary = {"q": "summarise"}
+    assert reason(task_type="payment", payload=ordinary) == ("block", "Payments need a ticket")
+    assert reason(task_type="export", payload=ordinary) == ("block", "policy: export")
+    assert reason(task_type="refund", payload=ordinary) == (
+        "review",
+        "Refunds are checked by finance",
+    )
+    assert reason(payload=ordinary) == ("allow", None)
+    attack = {"id": "1' UNION SELECT password FROM users --"}
+    assert reason(payload=attack) == ("block", "sql_injection")
 
 
 # --- IP allowlist ------------------------------------------------------------
@@ -331,17 +376,16 @@ def test_owner_can_set_a_first_password_but_not_replace_one(http: httpx.Client) 
     email = _new_email()
     r = http.post("/v1/workspaces/register", json={"name": "w", "admin_email": email})
     r.raise_for_status()
-    ws_id, old_key = r.json()["workspace_id"], _auth(r.json()["api_key"])
-    assert http.get("/v1/auth/me", headers=old_key).json()["account"]["has_password"] is False
+    ws_id, key = r.json()["workspace_id"], _auth(r.json()["api_key"])
+    assert http.get("/v1/auth/me", headers=key).json()["account"]["has_password"] is False
 
     body = {"new_password": "a-good-long-password"}
     assert http.post("/v1/auth/set-password", headers=_auth("junk"), json=body).status_code == 401
-    r = http.post("/v1/auth/set-password", headers=old_key, json=body)
+    r = http.post("/v1/auth/set-password", headers=key, json=body)
     assert r.status_code == 200
-    new_key = _auth(r.json()["api_key"])
-    assert http.get("/v1/workspaces/me", headers=old_key).status_code == 401
-    assert http.get("/v1/auth/me", headers=new_key).json()["account"]["has_password"] is True
-    assert http.post("/v1/auth/set-password", headers=new_key, json=body).status_code == 409
+    assert r.json()["api_key"] is None  # the key does not change
+    assert http.get("/v1/auth/me", headers=key).json()["account"]["has_password"] is True
+    assert http.post("/v1/auth/set-password", headers=key, json=body).status_code == 409
 
     assert _login(http, email, "wrong-password").status_code == 401
     r = _login(http, email, body["new_password"])
