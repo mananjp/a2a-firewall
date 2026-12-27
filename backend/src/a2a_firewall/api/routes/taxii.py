@@ -15,6 +15,7 @@ import logging
 import uuid
 from datetime import UTC, datetime
 from typing import Any
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
@@ -23,6 +24,7 @@ from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from a2a_firewall.api.deps import get_current_workspace
+from a2a_firewall.core.audit_logger import add_audit_entry, changes
 from a2a_firewall.core.stix_converter import (
     a2a_firewall_identity,
     create_bundle,
@@ -145,7 +147,19 @@ async def add_collection_objects(
     db: AsyncSession = Depends(get_db),
 ) -> JSONResponse:
     """TAXII 2.1 Add Objects — add STIX objects to a collection."""
-    result = await add_objects(ws.id, collection_id, body.objects, db, source="taxii-api")
+    result = await add_objects(
+        ws.id, collection_id, body.objects, db, source="taxii-api", commit=False
+    )
+    if result.get("success_count"):
+        add_audit_entry(
+            db,
+            ws,
+            "threat_intel.objects_added",
+            "threat_collection",
+            collection_id,
+            f"Added {result['success_count']} threat intelligence objects",
+        )
+    await db.commit()
 
     # Also apply indicators to the IPS engine for immediate effect
     indicators = [o for o in body.objects if o.get("type") == "indicator"]
@@ -294,6 +308,16 @@ class FeedCreate(BaseModel):
     enabled: bool = True
 
 
+def _recorded_feed(feed: ThreatFeed) -> dict[str, Any]:
+    """What goes in the audit log: never the feed's credentials."""
+    return {
+        "name": feed.name,
+        "enabled": feed.enabled,
+        "poll_interval_minutes": feed.poll_interval_minutes,
+        "auth_type": feed.auth_type,
+    }
+
+
 @router.post("/feeds")
 async def create_feed(
     body: FeedCreate,
@@ -313,6 +337,16 @@ async def create_feed(
         enabled=body.enabled,
     )
     db.add(feed)
+    await db.flush()
+    add_audit_entry(
+        db,
+        ws,
+        "threat_feed.created",
+        "threat_feed",
+        feed.id,
+        f"Added threat feed '{feed.name}'",
+        {"host": urlsplit(feed.taxii_url).hostname, **_recorded_feed(feed)},
+    )
     await db.commit()
     await db.refresh(feed)
 
@@ -391,6 +425,15 @@ async def poll_feed(
     feed_row.last_polled_at = datetime.now(UTC)
     feed_row.last_poll_status = "success" if poll_result["objects_received"] > 0 else "empty"
     feed_row.objects_received = (feed_row.objects_received or 0) + poll_result["objects_received"]
+    add_audit_entry(
+        db,
+        ws,
+        "threat_feed.polled",
+        "threat_feed",
+        feed_row.id,
+        f"Fetched {poll_result['objects_received']} objects from threat feed '{feed_row.name}'",
+        {"signatures_created": poll_result["signatures_created"]},
+    )
     await db.commit()
 
     return poll_result
@@ -413,6 +456,14 @@ async def delete_feed(
     if not feed:
         raise HTTPException(404, "Feed not found")
 
+    add_audit_entry(
+        db,
+        ws,
+        "threat_feed.deleted",
+        "threat_feed",
+        feed.id,
+        f"Removed threat feed '{feed.name}'",
+    )
     await db.delete(feed)
     await db.commit()
     return {"status": "deleted", "id": feed_id}
@@ -444,6 +495,7 @@ async def update_feed(
     if not feed:
         raise HTTPException(404, "Feed not found")
 
+    before = _recorded_feed(feed)
     if body.name is not None:
         feed.name = body.name
     if body.enabled is not None:
@@ -455,6 +507,19 @@ async def update_feed(
     if body.auth_credentials is not None:
         feed.auth_credentials = body.auth_credentials
 
+    diff = changes(before, _recorded_feed(feed))
+    if body.auth_credentials is not None:
+        diff["credentials"] = "replaced"
+    if diff:
+        add_audit_entry(
+            db,
+            ws,
+            "threat_feed.updated",
+            "threat_feed",
+            feed.id,
+            f"Changed threat feed '{feed.name}'",
+            diff,
+        )
     await db.commit()
     await db.refresh(feed)
 

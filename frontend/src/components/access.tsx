@@ -2,7 +2,7 @@
 
 import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
 import { useRouter } from "next/navigation";
-import { ApiError, auth, clearAuth, workspaces } from "@/lib/api";
+import { ApiError, auth, clearAuth, SIGN_IN_REFUSED, workspaces } from "@/lib/api";
 import type { Me, Workspace } from "@/lib/types";
 import { Button } from "@/components/ui/button";
 
@@ -33,15 +33,24 @@ export function AccessProvider({ children }: { children: ReactNode }) {
   const [refused, setRefused] = useState<string | null>(null);
 
   useEffect(() => {
+    let checking = false; // this request can be refused too, and must not start another check
+    async function check() {
+      if (checking) return;
+      checking = true;
+      try {
+        setWorkspace(await workspaces.me());
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401)
+          setRefused("Your sign-in has expired, or the key was replaced.");
+        if (err instanceof ApiError && err.status === 403) setRefused(err.message);
+      } finally {
+        checking = false;
+      }
+    }
+    void check();
     auth.me().then(setMe).catch(() => {}); // API keys have no account
-    workspaces
-      .me()
-      .then(setWorkspace)
-      .catch((err) => {
-        if (!(err instanceof ApiError)) return;
-        if (err.status === 401) setRefused("Your sign-in has expired, or the key was replaced.");
-        if (err.status === 403) setRefused(err.message);
-      });
+    window.addEventListener(SIGN_IN_REFUSED, check);
+    return () => window.removeEventListener(SIGN_IN_REFUSED, check);
   }, []);
 
   const value = useMemo<AccessValue>(

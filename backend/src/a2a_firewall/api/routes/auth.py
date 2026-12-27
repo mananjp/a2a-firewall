@@ -26,10 +26,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from a2a_firewall.api.access import ACCESS_OFF, MEMBER, OWNER, account_access
 from a2a_firewall.api.deps import get_current_account
-from a2a_firewall.core.audit_logger import log_audit_event
+from a2a_firewall.core.actor import Actor
+from a2a_firewall.core.audit_logger import add_audit_entry
 from a2a_firewall.core.config import is_demo_email, settings
 from a2a_firewall.core.jwt_auth import create_access_token
-from a2a_firewall.core.security import generate_api_key, hash_api_key
+from a2a_firewall.core.security import generate_api_key, hash_api_key, replace_workspace_key
 from a2a_firewall.db.database import get_db
 from a2a_firewall.db.models import (
     Account,
@@ -41,6 +42,31 @@ from a2a_firewall.db.models import (
 
 router = APIRouter()
 _ph = PasswordHasher()
+
+# The published demo logins, and the plan each one shows
+_DEMO_TIERS = {
+    "admin@a2afirewall.dev": "enterprise",
+    "auditor@a2afirewall.dev": "team",
+    "trial@a2afirewall.dev": "pro",
+    "traffic@a2afirewall.dev": "pro",
+}
+_DEMO_AGENTS = [
+    (
+        "ResearchAssistant",
+        "Autonomous web research & document analysis agent",
+        ["research", "web_search", "summarize"],
+    ),
+    (
+        "CustomerSupportBot",
+        "Frontline customer support and query responder",
+        ["chat", "orders", "tickets"],
+    ),
+    (
+        "DataSyncService",
+        "Internal ETL microservice and data synchronization pipeline",
+        ["database", "etl", "export"],
+    ),
+]
 
 # ---------------------------------------------------------------------------
 # Request / response schemas
@@ -172,19 +198,10 @@ async def _ensure_account_and_link(
     provider_user_id: str | None = None,
     full_name: str | None = None,
     avatar_url: str | None = None,
-) -> tuple[Account, str]:
-    """Ensure Account exists, link to Workspace, and return (Account, jwt_session_token)."""
+) -> Account:
+    """Return the account for an email, created and linked to its workspace if needed."""
     clean_email = email.strip().lower()
     account = await _account_for_email(db, clean_email)
-
-    # Determine default tier: admin persona gets full enterprise access, others get tier-specific or free
-    default_tier = "free"
-    if clean_email == "admin@a2afirewall.dev":
-        default_tier = "enterprise"
-    elif clean_email == "auditor@a2afirewall.dev":
-        default_tier = "team"
-    elif clean_email in ("trial@a2afirewall.dev", "traffic@a2afirewall.dev"):
-        default_tier = "pro"
 
     if not account:
         account = Account(
@@ -194,13 +211,11 @@ async def _ensure_account_and_link(
             provider_user_id=provider_user_id,
             full_name=full_name or clean_email.split("@")[0],
             avatar_url=avatar_url,
-            tier=default_tier,
+            tier="free",
         )
         db.add(account)
         await db.flush()
     else:
-        if clean_email == "admin@a2afirewall.dev" and account.tier != "enterprise":
-            account.tier = "enterprise"
         if password_hash and not account.password_hash:
             account.password_hash = password_hash
         if avatar_url and not account.avatar_url:
@@ -224,7 +239,7 @@ async def _ensure_account_and_link(
         db.add(link)
         await db.flush()
 
-    return account, _session_token(account, ws)
+    return account
 
 
 def _session_token(account: Account, ws: Workspace) -> str:
@@ -238,12 +253,71 @@ def _session_token(account: Account, ws: Workspace) -> str:
     )
 
 
-def _member_login(account: Account, ws: Workspace, message: str) -> dict[str, Any]:
-    """Sign a member in. They never get the workspace key, which has full access."""
+def _actor(account: Account) -> Actor:
+    return Actor(account.email, "user", account.id)
+
+
+def _record_new_workspace(db: AsyncSession, account: Account, ws: Workspace) -> None:
+    add_audit_entry(
+        db,
+        ws,
+        "workspace.created",
+        "workspace",
+        ws.id,
+        f"Created the workspace '{ws.name}'",
+        actor=_actor(account),
+    )
+
+
+def _record_sign_in(db: AsyncSession, account: Account, ws: Workspace, how: str) -> None:
+    add_audit_entry(
+        db,
+        ws,
+        "auth.signed_in",
+        "account",
+        account.id,
+        f"Signed in {how}",
+        actor=_actor(account),
+    )
+
+
+def _retire_shared_key(db: AsyncSession, account: Account, ws: Workspace) -> str | None:
+    """Replace a key that an older version gave out at sign-in, and return the new one.
+
+    Those versions did not always check the password, so somebody else may hold
+    that key. This happens once: newer keys stay valid until the owner replaces them.
+    """
+    if ws.api_key_created_at is not None:
+        return None
+    new_key = replace_workspace_key(ws)
+    add_audit_entry(
+        db,
+        ws,
+        "workspace.key_replaced",
+        "workspace",
+        ws.id,
+        "Replaced the workspace key, because an older version gave it out at every sign-in",
+        actor=_actor(account),
+    )
+    return new_key
+
+
+def _signed_in(
+    account: Account,
+    ws: Workspace,
+    message: str,
+    api_key: str | None = None,
+    key_replaced: bool = False,
+) -> dict[str, Any]:
+    """The response to a sign-in: a session, plus the key of a workspace that was just made.
+
+    `key_replaced` tells the owner that scripts using the old key need a new one.
+    """
     return {
         "workspace_id": str(ws.id),
         "admin_email": ws.admin_email,
-        "api_key": None,
+        "api_key": api_key,
+        "key_replaced": key_replaced,
         "session_token": _session_token(account, ws),
         "account": {
             "id": str(account.id),
@@ -325,163 +399,86 @@ async def register(body: RegisterRequest, db: AsyncSession = Depends(get_db)) ->
     db.add(ws)
     await db.flush()
 
-    account, session_token = await _ensure_account_and_link(
+    account = await _ensure_account_and_link(
         db=db,
         email=email,
         ws=ws,
         password_hash=pw_hash,
         full_name=body.full_name,
     )
-
+    _record_new_workspace(db, account, ws)
     await db.commit()
-    await db.refresh(ws)
-    await db.refresh(account)
 
-    return {
-        "workspace_id": str(ws.id),
-        "admin_email": ws.admin_email,
-        "api_key": new_raw,
-        "session_token": session_token,
-        "account": {
-            "id": str(account.id),
-            "email": account.email,
-            "full_name": account.full_name,
-            "avatar_url": account.avatar_url,
-            "tier": account.tier,
-        },
-        "message": "Workspace created. Store the API key securely — it cannot be recovered.",
-    }
+    return _signed_in(
+        account,
+        ws,
+        "Workspace created. Store the API key securely — it cannot be recovered.",
+        api_key=new_raw,
+    )
+
+
+async def _demo_login(db: AsyncSession, email: str) -> dict[str, Any]:
+    """Open one of the shared demo workspaces. Creates it on first use."""
+    is_admin = email == "admin@a2afirewall.dev"
+    name = email.split("@")[0].capitalize()
+    result = await db.execute(select(Workspace).where(Workspace.admin_email == email))
+    ws = result.scalar_one_or_none()
+    if not ws:
+        ws = Workspace(
+            name="Admin Demo Mesh" if is_admin else f"{name} Demo Workspace",
+            admin_email=email,
+            api_key_hash=generate_api_key("ws")[1],
+        )
+        db.add(ws)
+        await db.flush()
+    if is_admin and not ws.password_hash:
+        ws.password_hash = _hash_password("admin12345")
+
+    if is_admin:
+        # Ensure default demo agents exist so Agent Mesh, SOC, & Simulation have live data immediately
+        agent_check = await db.execute(select(Agent.id).where(Agent.workspace_id == ws.id).limit(1))
+        if agent_check.scalar_one_or_none() is None:
+            for agent_name, description, capabilities in _DEMO_AGENTS:
+                db.add(
+                    Agent(
+                        workspace_id=ws.id,
+                        name=agent_name,
+                        description=description,
+                        api_key_hash=generate_api_key("ag")[1],
+                        capabilities=capabilities,
+                        status="active",
+                    )
+                )
+            await db.flush()
+
+    account = await _ensure_account_and_link(
+        db, email, ws, full_name="Security Admin" if is_admin else name
+    )
+    account.tier = _DEMO_TIERS[email]
+    _retire_shared_key(db, account, ws)
+    _record_sign_in(db, account, ws, "to the shared demo")
+    await db.commit()
+    return _signed_in(
+        account,
+        ws,
+        "Authenticated as Admin. Full Enterprise access granted for all features."
+        if is_admin
+        else f"Demo persona connected ({account.tier.capitalize()} Tier).",
+    )
 
 
 @router.post("/login")
 async def login(body: LoginRequest, db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
-    """Authenticate and return an API key and JWT session token."""
+    """Sign in and return a session token.
+
+    Someone new gets a workspace, and its key once. Signing in to an existing
+    workspace never returns or changes its key.
+    """
     clean_email = body.email.strip().lower()
 
-    # ── ADMIN PERSONA (FULL ENTERPRISE DEMO ACCESS) ──
-    # admin@a2afirewall.dev provides instant, full-featured access to demo all capabilities when enabled
-    if clean_email == "admin@a2afirewall.dev" and settings.ENABLE_DEMO_PERSONAS:
-        result = await db.execute(select(Workspace).where(Workspace.admin_email == clean_email))
-        ws = result.scalar_one_or_none()
-        if not ws:
-            new_raw, new_hash = generate_api_key("ws")
-            ws = Workspace(
-                name="Admin Demo Mesh",
-                admin_email=clean_email,
-                api_key_hash=new_hash,
-                password_hash=_hash_password("admin12345"),
-            )
-            db.add(ws)
-            await db.flush()
-        else:
-            new_raw, new_hash = generate_api_key("ws")
-            ws.api_key_hash = new_hash
-            if not ws.password_hash:
-                ws.password_hash = _hash_password("admin12345")
+    if settings.ENABLE_DEMO_PERSONAS and clean_email in _DEMO_TIERS:
+        return await _demo_login(db, clean_email)
 
-        # Ensure default demo agents exist so Agent Mesh, SOC, & Simulation have live data immediately
-        agent_check = await db.execute(select(Agent).where(Agent.workspace_id == ws.id))
-        existing_agents = agent_check.scalars().all()
-        if not existing_agents:
-            demo_agents = [
-                Agent(
-                    workspace_id=ws.id,
-                    name="ResearchAssistant",
-                    description="Autonomous web research & document analysis agent",
-                    api_key_hash=generate_api_key("ag")[1],
-                    capabilities=["research", "web_search", "summarize"],
-                    status="active",
-                ),
-                Agent(
-                    workspace_id=ws.id,
-                    name="CustomerSupportBot",
-                    description="Frontline customer support and query responder",
-                    api_key_hash=generate_api_key("ag")[1],
-                    capabilities=["chat", "orders", "tickets"],
-                    status="active",
-                ),
-                Agent(
-                    workspace_id=ws.id,
-                    name="DataSyncService",
-                    description="Internal ETL microservice and data synchronization pipeline",
-                    api_key_hash=generate_api_key("ag")[1],
-                    capabilities=["database", "etl", "export"],
-                    status="active",
-                ),
-            ]
-            for ag in demo_agents:
-                db.add(ag)
-            await db.flush()
-
-        account, session_token = await _ensure_account_and_link(
-            db, clean_email, ws, full_name="Security Admin"
-        )
-        account.tier = "enterprise"
-        await db.commit()
-        await db.refresh(ws)
-        await db.refresh(account)
-
-        return {
-            "workspace_id": str(ws.id),
-            "admin_email": ws.admin_email,
-            "api_key": new_raw,
-            "session_token": session_token,
-            "account": {
-                "id": str(account.id),
-                "email": account.email,
-                "full_name": account.full_name or "Security Admin",
-                "avatar_url": account.avatar_url,
-                "tier": "enterprise",
-            },
-            "message": "Authenticated as Admin. Full Enterprise access granted for all features.",
-        }
-
-    # ── OTHER DEMO PERSONAS ──
-    if settings.ENABLE_DEMO_PERSONAS and clean_email in (
-        "auditor@a2afirewall.dev",
-        "trial@a2afirewall.dev",
-        "traffic@a2afirewall.dev",
-    ):
-        target_tier = "team" if clean_email.startswith("auditor") else "pro"
-        result = await db.execute(select(Workspace).where(Workspace.admin_email == clean_email))
-        ws = result.scalar_one_or_none()
-        if not ws:
-            new_raw, new_hash = generate_api_key("ws")
-            ws = Workspace(
-                name=f"{clean_email.split('@')[0].capitalize()} Demo Workspace",
-                admin_email=clean_email,
-                api_key_hash=new_hash,
-            )
-            db.add(ws)
-            await db.flush()
-        else:
-            new_raw, new_hash = generate_api_key("ws")
-            ws.api_key_hash = new_hash
-
-        account, session_token = await _ensure_account_and_link(
-            db, clean_email, ws, full_name=clean_email.split("@")[0].capitalize()
-        )
-        account.tier = target_tier
-        await db.commit()
-        await db.refresh(ws)
-        await db.refresh(account)
-
-        return {
-            "workspace_id": str(ws.id),
-            "admin_email": ws.admin_email,
-            "api_key": new_raw,
-            "session_token": session_token,
-            "account": {
-                "id": str(account.id),
-                "email": account.email,
-                "full_name": account.full_name,
-                "avatar_url": account.avatar_url,
-                "tier": account.tier,
-            },
-            "message": f"Demo persona connected ({target_tier.capitalize()} Tier).",
-        }
-
-    # ── STANDARD USER LOGIN (FREE TIER DEFAULT) ──
     ws = await _workspace_for_email(db, clean_email)
     existing_account = await _account_for_email(db, clean_email)
 
@@ -494,7 +491,9 @@ async def login(body: LoginRequest, db: AsyncSession = Depends(get_db)) -> dict[
     if not ws and existing_account:
         joined = await _joined_workspace(db, existing_account)
         if joined:
-            return _member_login(existing_account, joined, f"Signed in to {joined.name}")
+            _record_sign_in(db, existing_account, joined, "with a password")
+            await db.commit()
+            return _signed_in(existing_account, joined, f"Signed in to {joined.name}")
     if not ws:
         # Auto-provision new Free tier workspace and account
         if not settings.DEBUG and not body.password:
@@ -509,52 +508,26 @@ async def login(body: LoginRequest, db: AsyncSession = Depends(get_db)) -> dict[
         )
         db.add(ws)
         await db.flush()
-        account, session_token = await _ensure_account_and_link(
-            db, clean_email, ws, password_hash=pw_hash
-        )
-        if not existing_account:
-            account.tier = "free"
+        account = await _ensure_account_and_link(db, clean_email, ws, password_hash=pw_hash)
+        _record_new_workspace(db, account, ws)
         await db.commit()
-        await db.refresh(ws)
-        await db.refresh(account)
+        return _signed_in(
+            account,
+            ws,
+            "Welcome! Free tier workspace provisioned. Upgrade anytime from Billing.",
+            api_key=new_raw,
+        )
 
-        return {
-            "workspace_id": str(ws.id),
-            "admin_email": ws.admin_email,
-            "api_key": new_raw,
-            "session_token": session_token,
-            "account": {
-                "id": str(account.id),
-                "email": account.email,
-                "full_name": account.full_name,
-                "avatar_url": account.avatar_url,
-                "tier": account.tier,
-            },
-            "message": "Welcome! Free tier workspace provisioned. Upgrade anytime from Billing.",
-        }
-
-    # Existing workspace sign-in
-    new_raw, new_hash = generate_api_key("ws")
-    ws.api_key_hash = new_hash
-    account, session_token = await _ensure_account_and_link(db, clean_email, ws)
+    account = await _ensure_account_and_link(db, clean_email, ws)
+    key_replaced = _retire_shared_key(db, account, ws) is not None
+    _record_sign_in(db, account, ws, "with a password" if body.password else "by email")
     await db.commit()
-    await db.refresh(ws)
-    await db.refresh(account)
-
-    return {
-        "workspace_id": str(ws.id),
-        "admin_email": ws.admin_email,
-        "api_key": new_raw,
-        "session_token": session_token,
-        "account": {
-            "id": str(account.id),
-            "email": account.email,
-            "full_name": account.full_name,
-            "avatar_url": account.avatar_url,
-            "tier": account.tier,
-        },
-        "message": f"Login successful. Active plan: {account.tier.capitalize()}",
-    }
+    return _signed_in(
+        account,
+        ws,
+        f"Login successful. Active plan: {account.tier.capitalize()}",
+        key_replaced=key_replaced,
+    )
 
 
 @router.get("/me")
@@ -647,19 +620,17 @@ async def accept_invite(
         db.add(AccountWorkspace(account_id=account.id, workspace_id=ws.id, role=MEMBER))
     member.invite_token_hash = None
     member.invite_expires_at = None
-    await db.commit()
-
-    await log_audit_event(
-        workspace_id=ws.id,
-        action="rbac.member_joined",
-        entity_type="member",
-        entity_id=str(member.id),
-        actor_email=account.email,
-        actor_id=str(account.id),
-        description=f"'{account.email}' joined with the role '{member.role}'",
-        db=db,
+    add_audit_entry(
+        db,
+        ws,
+        "rbac.member_joined",
+        "member",
+        member.id,
+        f"'{account.email}' joined with the role '{member.role}'",
+        actor=_actor(account),
     )
-    return _member_login(account, ws, f"Welcome to {ws.name}")
+    await db.commit()
+    return _signed_in(account, ws, f"Welcome to {ws.name}")
 
 
 @router.get("/oauth/github/url")
@@ -741,9 +712,10 @@ async def github_oauth_callback(
 
     # Find or create Workspace
     ws = await _workspace_for_email(db, clean_email)
-    new_raw, new_hash = generate_api_key("ws")
+    new_raw: str | None = None
 
     if not ws:
+        new_raw, new_hash = generate_api_key("ws")
         ws_name = f"{gh_user.get('login', clean_email.split('@')[0])}'s workspace"
         ws = Workspace(
             name=ws_name,
@@ -752,12 +724,9 @@ async def github_oauth_callback(
         )
         db.add(ws)
         await db.flush()
-    else:
-        # Rotate API key on login
-        ws.api_key_hash = new_hash
 
     # Ensure Account
-    account, session_token = await _ensure_account_and_link(
+    account = await _ensure_account_and_link(
         db=db,
         email=clean_email,
         ws=ws,
@@ -767,24 +736,15 @@ async def github_oauth_callback(
         avatar_url=gh_user.get("avatar_url"),
     )
 
+    key_replaced = _retire_shared_key(db, account, ws) is not None
+    if new_raw:
+        _record_new_workspace(db, account, ws)
+    _record_sign_in(db, account, ws, "with GitHub")
     await db.commit()
-    await db.refresh(ws)
-    await db.refresh(account)
 
-    return {
-        "workspace_id": str(ws.id),
-        "admin_email": ws.admin_email,
-        "api_key": new_raw,
-        "session_token": session_token,
-        "account": {
-            "id": str(account.id),
-            "email": account.email,
-            "full_name": account.full_name,
-            "avatar_url": account.avatar_url,
-            "tier": account.tier,
-        },
-        "message": "GitHub login successful.",
-    }
+    return _signed_in(
+        account, ws, "GitHub login successful.", api_key=new_raw, key_replaced=key_replaced
+    )
 
 
 @router.post("/change-password")
@@ -817,6 +777,15 @@ async def change_password(
     if account:
         account.password_hash = new_hash
 
+    add_audit_entry(
+        db,
+        ws,
+        "auth.password_changed",
+        "account",
+        account.id if account else None,
+        "Changed the password",
+        actor=_actor(account) if account else Actor(ws.admin_email, "user"),
+    )
     await db.commit()
 
     return {"message": "Password changed successfully."}
@@ -843,8 +812,17 @@ async def set_password(
     new_hash = _hash_password(body.new_password)
     account.password_hash = new_hash
     ws.password_hash = new_hash
-    # Anyone could have signed in before the password existed, so replace the key
-    new_raw, ws.api_key_hash = generate_api_key("ws")
+    add_audit_entry(
+        db,
+        ws,
+        "auth.password_set",
+        "account",
+        account.id,
+        "Set the first password",
+        actor=_actor(account),
+    )
+    # Someone signed in with this key needs the new one to stay signed in
+    new_raw = _retire_shared_key(db, account, ws)
     await db.commit()
 
     return {"message": "Password set.", "api_key": new_raw}

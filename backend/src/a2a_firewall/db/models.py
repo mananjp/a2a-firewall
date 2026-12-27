@@ -1,5 +1,5 @@
 import uuid
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import Boolean, Column, DateTime, Float, ForeignKey, Integer, String, Text
@@ -15,6 +15,10 @@ class Workspace(Base):
     name: Mapped[str] = Column(String, nullable=False)  # type: ignore[assignment]
     admin_email: Mapped[str] = Column(String, nullable=False, unique=True)  # type: ignore[assignment]
     api_key_hash: Mapped[str] = Column(String, nullable=False)  # type: ignore[assignment]
+    # Null: the key is from a version that handed out a new one at every sign-in
+    api_key_created_at: Mapped[datetime | None] = Column(  # type: ignore[assignment]
+        DateTime(timezone=True), nullable=True, default=lambda: datetime.now(UTC)
+    )
     password_hash: Mapped[str | None] = Column(  # type: ignore[assignment]
         String, nullable=True
     )  # Argon2id hash, nullable for legacy rows

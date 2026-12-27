@@ -11,7 +11,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from a2a_firewall.api.deps import get_current_workspace
-from a2a_firewall.core.audit_logger import log_audit_event
+from a2a_firewall.core.audit_logger import add_audit_entry, changes
 from a2a_firewall.core.retention_engine import (
     MINIMUM_COMPLIANCE_DAYS,
     calculate_retention_candidates,
@@ -21,6 +21,7 @@ from a2a_firewall.core.retention_engine import (
 from a2a_firewall.db.database import get_db
 from a2a_firewall.db.models import (
     AuditLog,
+    DataRetentionPolicy,
     SOCAlert,
     Task,
     TelemetryRow,
@@ -47,6 +48,18 @@ class PurgeRequest(BaseModel):
     dry_run: bool = True
 
 
+def _retention_settings(policy: DataRetentionPolicy) -> dict[str, Any]:
+    return {
+        "task_payload_days": policy.task_payload_days,
+        "telemetry_days": policy.telemetry_days,
+        "violations_days": policy.violations_days,
+        "soc_alerts_days": policy.soc_alerts_days,
+        "audit_log_days": policy.audit_log_days,
+        "auto_purge_enabled": policy.auto_purge_enabled,
+        "scrub_pii_after_days": policy.scrub_pii_after_days,
+    }
+
+
 @router.get("/policy")
 async def get_retention_policy(
     ws: Workspace = Depends(get_current_workspace),
@@ -59,13 +72,7 @@ async def get_retention_policy(
     return {
         "workspace_id": str(ws.id),
         "policy": {
-            "task_payload_days": policy.task_payload_days,
-            "telemetry_days": policy.telemetry_days,
-            "violations_days": policy.violations_days,
-            "soc_alerts_days": policy.soc_alerts_days,
-            "audit_log_days": policy.audit_log_days,
-            "auto_purge_enabled": policy.auto_purge_enabled,
-            "scrub_pii_after_days": policy.scrub_pii_after_days,
+            **_retention_settings(policy),
             "last_purged_at": policy.last_purged_at.isoformat() if policy.last_purged_at else None,
         },
         "minimum_compliance_floors": MINIMUM_COMPLIANCE_DAYS,
@@ -81,15 +88,7 @@ async def update_retention_policy(
 ) -> dict[str, Any]:
     """Update retention windows and automated privacy scrubbing settings."""
     policy = await get_or_create_retention_policy(ws.id, db)
-    before = {
-        "task_payload_days": policy.task_payload_days,
-        "telemetry_days": policy.telemetry_days,
-        "violations_days": policy.violations_days,
-        "soc_alerts_days": policy.soc_alerts_days,
-        "audit_log_days": policy.audit_log_days,
-        "auto_purge_enabled": policy.auto_purge_enabled,
-        "scrub_pii_after_days": policy.scrub_pii_after_days,
-    }
+    before = _retention_settings(policy)
 
     if body.task_payload_days is not None:
         policy.task_payload_days = body.task_payload_days
@@ -122,28 +121,19 @@ async def update_retention_policy(
         policy.scrub_pii_after_days = body.scrub_pii_after_days
 
     policy.updated_at = datetime.utcnow()
+    add_audit_entry(
+        db,
+        ws,
+        "retention.policy_updated",
+        "retention",
+        policy.id,
+        "Updated workspace data retention lifecycle policy",
+        changes(before, _retention_settings(policy)),
+    )
     await db.commit()
     await db.refresh(policy)
 
-    await log_audit_event(
-        workspace_id=ws.id,
-        action="retention.policy_updated",
-        entity_type="retention",
-        entity_id=str(policy.id),
-        description="Updated workspace data retention lifecycle policy",
-        diff={"before": before, "after": body.model_dump(exclude_unset=True)},
-        db=db,
-    )
-
-    return {
-        "task_payload_days": policy.task_payload_days,
-        "telemetry_days": policy.telemetry_days,
-        "violations_days": policy.violations_days,
-        "soc_alerts_days": policy.soc_alerts_days,
-        "audit_log_days": policy.audit_log_days,
-        "auto_purge_enabled": policy.auto_purge_enabled,
-        "scrub_pii_after_days": policy.scrub_pii_after_days,
-    }
+    return _retention_settings(policy)
 
 
 @router.post("/purge")
@@ -156,14 +146,17 @@ async def trigger_retention_purge(
     result = await execute_retention_purge(ws.id, dry_run=body.dry_run, db=db)
 
     if not body.dry_run:
-        await log_audit_event(
-            workspace_id=ws.id,
-            action="retention.purge_executed",
-            entity_type="retention",
-            description=f"Executed data retention purge: {result.get('purged_records', 0)} records removed",
+        add_audit_entry(
+            db,
+            ws,
+            "retention.purge_executed",
+            "retention",
+            description=(
+                f"Executed data retention purge: {result.get('purged_records', 0)} records removed"
+            ),
             diff=result.get("breakdown", {}),
-            db=db,
         )
+        await db.commit()
 
     return result
 

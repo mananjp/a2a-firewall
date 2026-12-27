@@ -331,17 +331,16 @@ def test_owner_can_set_a_first_password_but_not_replace_one(http: httpx.Client) 
     email = _new_email()
     r = http.post("/v1/workspaces/register", json={"name": "w", "admin_email": email})
     r.raise_for_status()
-    ws_id, old_key = r.json()["workspace_id"], _auth(r.json()["api_key"])
-    assert http.get("/v1/auth/me", headers=old_key).json()["account"]["has_password"] is False
+    ws_id, key = r.json()["workspace_id"], _auth(r.json()["api_key"])
+    assert http.get("/v1/auth/me", headers=key).json()["account"]["has_password"] is False
 
     body = {"new_password": "a-good-long-password"}
     assert http.post("/v1/auth/set-password", headers=_auth("junk"), json=body).status_code == 401
-    r = http.post("/v1/auth/set-password", headers=old_key, json=body)
+    r = http.post("/v1/auth/set-password", headers=key, json=body)
     assert r.status_code == 200
-    new_key = _auth(r.json()["api_key"])
-    assert http.get("/v1/workspaces/me", headers=old_key).status_code == 401
-    assert http.get("/v1/auth/me", headers=new_key).json()["account"]["has_password"] is True
-    assert http.post("/v1/auth/set-password", headers=new_key, json=body).status_code == 409
+    assert r.json()["api_key"] is None  # the key does not change
+    assert http.get("/v1/auth/me", headers=key).json()["account"]["has_password"] is True
+    assert http.post("/v1/auth/set-password", headers=key, json=body).status_code == 409
 
     assert _login(http, email, "wrong-password").status_code == 401
     r = _login(http, email, body["new_password"])

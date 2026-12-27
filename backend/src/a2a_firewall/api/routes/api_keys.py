@@ -13,9 +13,11 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from a2a_firewall.api.deps import get_current_workspace_flexible
+from a2a_firewall.core.actor import get_actor
+from a2a_firewall.core.audit_logger import add_audit_entry
 from a2a_firewall.core.security import hash_api_key
 from a2a_firewall.db.database import get_db
-from a2a_firewall.db.models import APIKeyRecord, Workspace
+from a2a_firewall.db.models import Account, APIKeyRecord, Workspace
 
 router = APIRouter()
 
@@ -36,6 +38,7 @@ class APIKeyItem(BaseModel):
     created_at: str | None = None
     last_used_at: str | None = None
     expires_at: str | None = None
+    created_by: str | None = None
     is_revoked: bool
 
 
@@ -51,14 +54,14 @@ async def list_api_keys(
 ) -> list[APIKeyItem]:
     """List all API keys created for the workspace."""
     result = await db.execute(
-        select(APIKeyRecord)
+        select(APIKeyRecord, Account.email)
+        .outerjoin(Account, Account.id == APIKeyRecord.created_by_account_id)
         .where(
             APIKeyRecord.workspace_id == workspace.id,
             APIKeyRecord.is_revoked.is_(False),
         )
         .order_by(APIKeyRecord.created_at.desc())
     )
-    records = result.scalars().all()
     return [
         APIKeyItem(
             id=str(r.id),
@@ -67,9 +70,10 @@ async def list_api_keys(
             created_at=r.created_at.isoformat() if r.created_at else None,
             last_used_at=r.last_used_at.isoformat() if r.last_used_at else None,
             expires_at=r.expires_at.isoformat() if r.expires_at else None,
+            created_by=email,
             is_revoked=r.is_revoked,
         )
-        for r in records
+        for r, email in result.all()
     ]
 
 
@@ -98,11 +102,21 @@ async def create_api_key(
         key_prefix=prefix,
         key_hash=key_hash,
         expires_at=expires_at,
+        created_by_account_id=get_actor().account_id,
         is_revoked=False,
     )
     db.add(record)
+    await db.flush()
+    add_audit_entry(
+        db,
+        workspace,
+        "api_key.created",
+        "api_key",
+        record.id,
+        f"Created API key '{record.name}' ({record.key_prefix})",
+        {"expires_at": expires_at.isoformat() if expires_at else None},
+    )
     await db.commit()
-    await db.refresh(record)
 
     return {
         "id": str(record.id),
@@ -131,6 +145,7 @@ async def revoke_api_key(
         select(APIKeyRecord).where(
             APIKeyRecord.id == key_uuid,
             APIKeyRecord.workspace_id == workspace.id,
+            APIKeyRecord.is_revoked.is_(False),
         )
     )
     record = result.scalar_one_or_none()
@@ -138,6 +153,14 @@ async def revoke_api_key(
         raise HTTPException(status_code=404, detail="API key not found")
 
     record.is_revoked = True
+    add_audit_entry(
+        db,
+        workspace,
+        "api_key.revoked",
+        "api_key",
+        record.id,
+        f"Revoked API key '{record.name}' ({record.key_prefix})",
+    )
     await db.commit()
 
     return {

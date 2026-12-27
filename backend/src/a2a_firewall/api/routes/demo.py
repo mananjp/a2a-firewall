@@ -22,6 +22,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from a2a_firewall.api.deps import get_current_workspace
+from a2a_firewall.core.audit_logger import add_audit_entry
 from a2a_firewall.db.database import get_db
 from a2a_firewall.db.models import Agent, AgentPermission, Workspace
 from a2a_firewall.detection.orchestrator import run_inspection
@@ -167,6 +168,13 @@ async def demo_run(
             created.append(agent)
         await db.flush()
         agents = created
+        add_audit_entry(
+            db,
+            workspace,
+            "agent.created",
+            "agent",
+            description=f"Registered demo agents: {', '.join(a.name for a in created)}",
+        )
 
         # Create permissions so demo agents can talk to each other
         for sender_agent in agents:
@@ -205,6 +213,15 @@ async def demo_run(
                 task_type=scenario["task_type"],
                 allowed=True,
             )
+        )
+        add_audit_entry(
+            db,
+            workspace,
+            "agent.permission_added",
+            "agent",
+            sender.id,
+            f"Allowed '{sender.name}' to send {scenario['task_type']} tasks to '{receiver.name}' "
+            "for a demo",
         )
         await db.flush()
 
@@ -559,7 +576,7 @@ async def demo_run_delegation(
     )
     existing = {a.name.lower(): a for a in result.scalars().all()}
 
-    created_any = False
+    created: list[str] = []
     for agent_def in DELEGATION_DEMO_AGENTS:
         key = str(agent_def["name"]).lower()
         if key not in existing:
@@ -574,9 +591,16 @@ async def demo_run_delegation(
             )
             db.add(agent)
             existing[key] = agent
-            created_any = True
+            created.append(agent.name)
 
-    if created_any:
+    if created:
+        add_audit_entry(
+            db,
+            workspace,
+            "agent.created",
+            "agent",
+            description=f"Registered demo agents: {', '.join(created)}",
+        )
         await db.flush()
         # Ensure permissions exist for delegation demo agents
         names = [str(d["name"]).lower() for d in DELEGATION_DEMO_AGENTS]

@@ -52,6 +52,7 @@ from a2a_firewall.api.routes import (
 from a2a_firewall.api.routes import (
     settings as settings_routes,
 )
+from a2a_firewall.core.actor import set_client_ip
 from a2a_firewall.core.config import settings
 from a2a_firewall.core.jwt_auth import decode_access_token
 from a2a_firewall.core.network_security import check_ip_allowlist, extract_client_ip
@@ -224,6 +225,7 @@ async def security_and_rate_limit_middleware(request: Request, call_next: Any) -
     )
 
     client_ip = extract_client_ip(request)
+    set_client_ip(client_ip)
     auth_header = request.headers.get("authorization", "")
     key: str | None = f"ip:{client_ip}"
     ws_id = None

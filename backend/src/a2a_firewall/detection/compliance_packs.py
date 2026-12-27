@@ -194,7 +194,7 @@ async def apply_compliance_pack(
     Inserts the policy rules into the policy_rules table with a framework_tag.
     Skips rules that already exist for this workspace+framework.
 
-    Returns summary of installed rules.
+    Returns summary of installed rules. The caller records the change and commits.
     """
     pack_rules = COMPLIANCE_PACKS.get(framework)
     if pack_rules is None:
@@ -248,8 +248,6 @@ async def apply_compliance_pack(
             )
         )
 
-    await db.commit()
-
     return {
         "framework": framework,
         "installed": installed,
@@ -263,7 +261,7 @@ async def remove_compliance_pack(
     framework: str,
     db: AsyncSession,
 ) -> dict[str, Any]:
-    """Remove all policy rules for a given framework from a workspace."""
+    """Remove all policy rules for a given framework. The caller records it and commits."""
     result = await db.execute(
         select(PolicyRule).where(
             PolicyRule.workspace_id == workspace_id,
@@ -286,7 +284,6 @@ async def remove_compliance_pack(
     if pack:
         await db.delete(pack)
 
-    await db.commit()
     return {"framework": framework, "removed": count}
 
 

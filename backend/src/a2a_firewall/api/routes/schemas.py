@@ -8,6 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from a2a_firewall.api.deps import get_current_workspace
+from a2a_firewall.core.audit_logger import add_audit_entry
 from a2a_firewall.db.database import get_db
 from a2a_firewall.db.models import TaskSchema, Workspace
 
@@ -33,8 +34,17 @@ async def register_schema(
         json_schema=body.json_schema,
     )
     db.add(ts)
+    await db.flush()
+    add_audit_entry(
+        db,
+        ws,
+        "schema.registered",
+        "schema",
+        ts.id,
+        f"Registered schema {ts.version} for '{ts.task_type}' tasks",
+        {"json_schema": ts.json_schema},
+    )
     await db.commit()
-    await db.refresh(ts)
     return {"id": str(ts.id), "task_type": ts.task_type, "version": ts.version}
 
 

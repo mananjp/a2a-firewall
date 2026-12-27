@@ -17,6 +17,8 @@ export interface Workspace {
   compliance_frameworks?: string[];
   ips_mode?: string;
   created_at: string;
+  /** When the workspace key was made. Null if an older version gave it out at sign-in. */
+  api_key_created_at?: string | null;
   /** What the signed-in person may do. An older server does not send it. */
   access?: {
     name: string;
@@ -58,6 +60,17 @@ export interface Agent {
 
 export interface AgentWithKey extends Agent {
   api_key: string;
+}
+
+export interface ApiKeyItem {
+  id: string;
+  name: string;
+  /** The first and last characters, enough to recognise it. */
+  key_prefix: string;
+  created_at: string;
+  created_by?: string | null;
+  last_used_at?: string | null;
+  expires_at?: string | null;
 }
 
 export interface Violation {
@@ -171,8 +184,10 @@ export interface StatsOverview {
 export interface LoginResponse {
   workspace_id: string;
   admin_email: string;
-  /** Null for invited members: the workspace key has full access. */
+  /** Only for a workspace that was just made. */
   api_key: string | null;
+  /** The workspace key came from an older version and had to be replaced. */
+  key_replaced?: boolean;
   session_token?: string;
   account?: {
     id: string;

@@ -13,6 +13,8 @@ from typing import Any, cast
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from a2a_firewall.core.actor import FIREWALL
+from a2a_firewall.core.audit_logger import add_audit_entry
 from a2a_firewall.core.config import settings
 from a2a_firewall.core.quota_manager import (
     TIER_LIMITS,
@@ -1008,6 +1010,17 @@ async def run_inspection(
                 agent_row = agent_result.scalar_one_or_none()
                 if agent_row and agent_row.status != "suspended":
                     agent_row.status = "suspended"
+                    add_audit_entry(
+                        db,
+                        workspace,
+                        "agent.suspended",
+                        "agent",
+                        sender.id,
+                        f"Suspended agent '{sender.name}' automatically: "
+                        f"{check['critical_count']} critical violations in "
+                        f"{counter.window_seconds / 60:.0f} minutes",
+                        actor=FIREWALL,
+                    )
 
                     # Create a P1 SOC alert for the auto-suspension
                     try:
@@ -1414,6 +1427,17 @@ async def _update_workflow_state(
         row = existing.scalar_one_or_none()
         quarantine = should_quarantine(state)
         anomalies = [a.to_dict() for a in state.anomalies]
+        if quarantine and not (row and row.quarantined):
+            add_audit_entry(
+                db,
+                workspace,
+                "workflow.quarantined",
+                "workflow",
+                root_uuid,
+                f"Quarantined a workflow of {state.node_count} tasks automatically",
+                {"anomalies": [a["anomaly_type"] for a in anomalies]},
+                actor=FIREWALL,
+            )
         if row is None:
             db.add(
                 WorkflowInstance(

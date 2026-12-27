@@ -163,7 +163,7 @@ async def execute_retention_purge(
     dry_run: bool,
     db: AsyncSession,
 ) -> dict[str, Any]:
-    """Perform data retention purging and PII redaction."""
+    """Purge old records and redact personal data. The caller records it and commits."""
     policy = await get_or_create_retention_policy(workspace_id, db)
     candidates_info = await calculate_retention_candidates(workspace_id, policy, db)
 
@@ -227,7 +227,6 @@ async def execute_retention_purge(
     )
 
     policy.last_purged_at = now
-    await db.commit()
 
     total_purged = (
         (del_telemetry.rowcount or 0)

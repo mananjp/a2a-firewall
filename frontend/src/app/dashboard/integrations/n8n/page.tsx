@@ -1,13 +1,14 @@
 "use client";
 
-import { useState, useCallback, useMemo } from "react";
+import { useState, useCallback, useEffect, useMemo } from "react";
 import Link from "next/link";
 import { PageHeader } from "@/components/layout/page-header";
 import { Card, CardHeader, CardTitle, CardContent } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { useAccess } from "@/components/access";
 import { useApiKey } from "@/hooks/use-api-key";
-import { firewall, dlpApi, stats } from "@/lib/api";
+import { agents, firewall, dlpApi, stats } from "@/lib/api";
 import {
   Workflow,
   ShieldCheck,
@@ -466,15 +467,23 @@ const TEMPLATES = [
 
 export default function N8nIntegrationPage() {
   const { workspaceKey } = useApiKey();
+  const { workspace, can } = useAccess();
   const [activeTab, setActiveTab] = useState<"proof" | "config" | "sandbox" | "templates">("proof");
 
   // Config tab state
   const [deployType, setDeployType] = useState<"cloud" | "self-hosted">("cloud");
   const [firewallUrl, setFirewallUrl] = useState("https://a2a-firewall1.onrender.com");
-  const [workspaceId, setWorkspaceId] = useState("d45a269f-5c4c-4e90-8ad7-af0d267b6862");
-  const [agentId, setAgentId] = useState("424e447e-77eb-42a8-8a8f-eb1caefa2459");
+  const workspaceId = workspace?.id ?? "";
+  const [agentId, setAgentId] = useState("");
   const [showApiKey, setShowApiKey] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
+  useEffect(() => {
+    agents
+      .list()
+      .then((all) => setAgentId((typed) => typed || (all[0]?.id ?? "")))
+      .catch(() => {}); // people who may not see agents can type an ID
+  }, []);
 
   // Sandbox state
   const [testScenario, setTestScenario] = useState<"benign" | "injection" | "sanitize" | "dlp">("benign");
@@ -533,7 +542,7 @@ export default function N8nIntegrationPage() {
       if (testScenario === "benign" || testScenario === "injection") {
         const res = await firewall.inspect({
           task_id: `n8n-ui-test-${Date.now()}`,
-          receiver_agent_id: agentId || "424e447e-77eb-42a8-8a8f-eb1caefa2459",
+          receiver_agent_id: agentId,
           task_type: "llm_call",
           payload: { prompt: sandboxPrompt },
           metadata: { source: "n8n-dashboard-sandbox" },
@@ -909,8 +918,8 @@ export default function N8nIntegrationPage() {
                     <input
                       type="text"
                       value={workspaceId}
-                      onChange={(e) => setWorkspaceId(e.target.value)}
-                      className="w-full text-xs font-mono px-3 py-2 rounded-lg bg-surface border border-hairline focus:border-accent focus:outline-none"
+                      readOnly
+                      className="w-full text-xs font-mono px-3 py-2 rounded-lg bg-surface-sunken border border-hairline text-ink-muted"
                     />
                     <Button
                       variant="outline"
@@ -932,6 +941,7 @@ export default function N8nIntegrationPage() {
                       type="text"
                       value={agentId}
                       onChange={(e) => setAgentId(e.target.value)}
+                      placeholder="Register an agent first"
                       className="w-full text-xs font-mono px-3 py-2 rounded-lg bg-surface border border-hairline focus:border-accent focus:outline-none"
                     />
                     <Button
@@ -947,33 +957,47 @@ export default function N8nIntegrationPage() {
 
                 <div>
                   <label className="text-[11px] font-mono uppercase text-ink-muted font-bold block mb-1.5">
-                    Workspace API Key (Bearer Token)
+                    API Key (Bearer Token)
                   </label>
-                  <div className="flex items-center gap-2">
-                    <input
-                      type={showApiKey ? "text" : "password"}
-                      value={workspaceKey || "agt_live_prod_sample_key_9941a"}
-                      readOnly
-                      className="w-full text-xs font-mono px-3 py-2 rounded-lg bg-surface-sunken border border-hairline text-ink-muted"
-                    />
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      onClick={() => setShowApiKey(!showApiKey)}
-                      className="shrink-0"
-                      title={showApiKey ? "Hide key" : "Show key"}
+                  {workspaceKey ? (
+                    <div className="flex items-center gap-2">
+                      <input
+                        type={showApiKey ? "text" : "password"}
+                        value={workspaceKey}
+                        readOnly
+                        className="w-full text-xs font-mono px-3 py-2 rounded-lg bg-surface-sunken border border-hairline text-ink-muted"
+                      />
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        onClick={() => setShowApiKey(!showApiKey)}
+                        className="shrink-0"
+                        title={showApiKey ? "Hide key" : "Show key"}
+                      >
+                        {showApiKey ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                      </Button>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        onClick={() => copyToClipboard(workspaceKey, "key")}
+                        className="shrink-0"
+                      >
+                        {copiedKey === "key" ? <Check className="h-3.5 w-3.5 text-allow" /> : <Copy className="h-3.5 w-3.5" />}
+                      </Button>
+                    </div>
+                  ) : can("keys:manage") ? (
+                    <Link
+                      href="/dashboard/api-keys"
+                      className="inline-flex items-center gap-1.5 py-2 font-medium text-accent hover:underline"
                     >
-                      {showApiKey ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
-                    </Button>
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      onClick={() => copyToClipboard(workspaceKey || "agt_live_prod_sample_key_9941a", "key")}
-                      className="shrink-0"
-                    >
-                      {copiedKey === "key" ? <Check className="h-3.5 w-3.5 text-allow" /> : <Copy className="h-3.5 w-3.5" />}
-                    </Button>
-                  </div>
+                      Create a key for n8n on the API Keys page
+                      <ArrowRight className="h-3.5 w-3.5" />
+                    </Link>
+                  ) : (
+                    <p className="py-2 text-ink-muted">
+                      Ask a workspace administrator to create an API key for n8n.
+                    </p>
+                  )}
                 </div>
               </div>
             </CardContent>

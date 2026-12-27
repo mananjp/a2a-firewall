@@ -11,6 +11,8 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from a2a_firewall.api.deps import get_current_workspace
+from a2a_firewall.api.routes.workspaces import record_settings_change, workspace_settings
+from a2a_firewall.core.audit_logger import add_audit_entry
 from a2a_firewall.db.database import get_db
 from a2a_firewall.db.models import Agent, Workspace
 from a2a_firewall.detection.ips_signatures import get_engine, get_violation_counter
@@ -58,7 +60,9 @@ async def set_ips_mode(
     if body.ips_mode not in valid_modes:
         raise HTTPException(400, f"Invalid IPS mode. Must be one of: {', '.join(valid_modes)}")
 
+    before = workspace_settings(ws)
     ws.ips_mode = body.ips_mode
+    record_settings_change(db, ws, before)
     await db.commit()
     await db.refresh(ws)
     return {"ips_mode": ws.ips_mode}
@@ -70,10 +74,7 @@ async def reinstate_agent(
     ws: Workspace = Depends(get_current_workspace),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    """Admin-only action to lift an auto-suspension and reset violation counters.
-
-    Logged as an audit event.
-    """
+    """Admin-only action to lift an auto-suspension and reset violation counters."""
     result = await db.execute(
         select(Agent).where(Agent.id == uuid.UUID(agent_id), Agent.workspace_id == ws.id)
     )
@@ -90,6 +91,14 @@ async def reinstate_agent(
     counter = get_violation_counter()
     counter.reset(str(agent.id))
 
+    add_audit_entry(
+        db,
+        ws,
+        "agent.reinstated",
+        "agent",
+        agent.id,
+        f"Lifted the suspension of agent '{agent.name}' and reset its violation count",
+    )
     await db.commit()
     return {
         "id": str(agent.id),

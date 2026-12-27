@@ -23,11 +23,13 @@ export function SetPasswordBanner() {
     e.preventDefault();
     setSaving(true);
     try {
-      await auth.setPassword(password);
+      const keyReplaced = await auth.setPassword(password);
       setDone(true);
       toast({
         title: "Password set",
-        description: "Your workspace key was replaced too. Update any script that used the old one.",
+        description: keyReplaced
+          ? "Your workspace key was replaced too. Update any script that used the old one."
+          : undefined,
         variant: "success",
       });
     } catch (err) {

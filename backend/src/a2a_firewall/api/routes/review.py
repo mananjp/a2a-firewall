@@ -12,7 +12,7 @@ from sqlalchemy.orm import aliased
 
 from a2a_firewall.api.deps import get_current_workspace
 from a2a_firewall.core.actor import get_actor
-from a2a_firewall.core.audit_logger import log_audit_event
+from a2a_firewall.core.audit_logger import add_audit_entry
 from a2a_firewall.db.database import get_db
 from a2a_firewall.db.models import Agent, PolicyRule, ReviewItem, Task, Violation, Workspace
 
@@ -106,16 +106,16 @@ async def decide_review(
     item.reviewer_notes = body.notes
     item.decided_at = datetime.now(UTC)
     item.decided_by = get_actor().name
-    await db.commit()
-    await log_audit_event(
-        workspace_id=ws.id,
-        action=f"review.{item.status}",
-        entity_type="review",
-        entity_id=str(item.id),
-        description=f"{item.status.capitalize()} the held message of task {item.task_id}",
-        diff={"task_id": str(item.task_id), "notes": body.notes},
-        db=db,
+    add_audit_entry(
+        db,
+        ws,
+        f"review.{item.status}",
+        "review",
+        item.id,
+        f"{item.status.capitalize()} the held message of task {item.task_id}",
+        {"task_id": str(item.task_id), "notes": body.notes},
     )
+    await db.commit()
 
     if item.review_callback_url:
         from a2a_firewall.core.network_security import validate_callback_url

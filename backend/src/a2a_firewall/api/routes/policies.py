@@ -9,6 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from a2a_firewall.api.deps import get_current_workspace
+from a2a_firewall.core.audit_logger import add_audit_entry
 from a2a_firewall.db.database import get_db
 from a2a_firewall.db.models import PolicyRule, Workspace
 
@@ -70,8 +71,17 @@ async def create_policy(
         block_reason=body.block_reason,
     )
     db.add(rule)
+    await db.flush()
+    add_audit_entry(
+        db,
+        ws,
+        "policy.created",
+        "policy",
+        rule.id,
+        f"Created policy '{rule.name}' ({rule.action}, priority {rule.priority})",
+        body.model_dump(mode="json", exclude_none=True),
+    )
     await db.commit()
-    await db.refresh(rule)
     return {
         "id": str(rule.id),
         "priority": rule.priority,
@@ -97,5 +107,13 @@ async def delete_policy(
     if not rule:
         raise HTTPException(404, "Rule not found")
     rule.is_active = False
+    add_audit_entry(
+        db,
+        ws,
+        "policy.deleted",
+        "policy",
+        rule.id,
+        f"Deleted policy '{rule.name}' ({rule.action}, priority {rule.priority})",
+    )
     await db.commit()
     return {"deleted": rule_id}

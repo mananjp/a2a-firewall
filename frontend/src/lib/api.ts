@@ -1,6 +1,7 @@
 import type {
   Agent,
   AgentWithKey,
+  ApiKeyItem,
   FirewallResponse,
   Invite,
   LineageNode,
@@ -40,6 +41,9 @@ import type {
 } from "./types";
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL ?? "";
+
+/** Sent when the server refuses a request because of who is asking. */
+export const SIGN_IN_REFUSED = "sign-in-refused";
 
 const KEY_STORAGE = "a2a_workspace_key";
 const SESSION_STORAGE = "a2a_session_token";
@@ -178,13 +182,14 @@ async function request<T>(
     headers,
     signal,
   });
+  if (res.status === 401) window.dispatchEvent(new Event(SIGN_IN_REFUSED));
   if (!res.ok) throw await toApiError(res);
   if (res.status === 204) return undefined as T;
   return (await res.json()) as T;
 }
 
 /** Save a protected file. A plain link would not carry the sign-in, so it would be refused. */
-async function download(path: string, filename: string): Promise<void> {
+async function download(path: string, filename: string): Promise<Headers> {
   const res = await fetch(`${API_BASE}${path}`, { headers: authHeaders() });
   if (!res.ok) throw await toApiError(res);
   const url = URL.createObjectURL(await res.blob());
@@ -193,6 +198,7 @@ async function download(path: string, filename: string): Promise<void> {
   link.download = filename;
   link.click();
   URL.revokeObjectURL(url);
+  return res.headers;
 }
 
 export class ApiError extends Error {
@@ -205,10 +211,17 @@ export class ApiError extends Error {
 
 function storeLogin(res: LoginResponse): LoginResponse {
   clearAuth(); // never mix this sign-in with the previous person's key or workspace
-  if (res.api_key) setApiKey(res.api_key);
+  // The key never expires, so it is not left behind in the browser
   if (res.session_token) setSessionToken(res.session_token);
+  else if (res.api_key) setApiKey(res.api_key);
   if (res.account) setAccountInfo(res.account);
   return res;
+}
+
+/** Open the dashboard with a key instead of a personal sign-in. */
+export function signInWithKey(key: string): void {
+  clearAuth();
+  setApiKey(key);
 }
 
 export const auth = {
@@ -226,13 +239,14 @@ export const auth = {
         body: JSON.stringify(body),
       })
     ),
-  /** First password for an account that has none. The workspace key is replaced. */
+  /** First password for an account that has none. Returns whether the workspace key was replaced. */
   setPassword: async (new_password: string) => {
-    const res = await request<{ message: string; api_key: string }>("/v1/auth/set-password", {
+    const res = await request<{ message: string; api_key: string | null }>("/v1/auth/set-password", {
       method: "POST",
       body: JSON.stringify({ new_password }),
     });
-    setApiKey(res.api_key);
+    if (res.api_key && getApiKey()) setApiKey(res.api_key);
+    return Boolean(res.api_key);
   },
   me: () => request<Me>("/v1/auth/me"),
   viewInvite: (token: string) =>
@@ -262,6 +276,25 @@ export const workspaces = {
       method: "PATCH",
       body: JSON.stringify(body),
     }),
+  /** The old key stops working at once. */
+  replaceKey: async () => {
+    const res = await request<{ api_key: string }>("/v1/workspaces/me/rotate-key", {
+      method: "POST",
+    });
+    if (getApiKey()) setApiKey(res.api_key); // signed in with the key itself
+    return res.api_key;
+  },
+};
+
+export const apiKeys = {
+  list: () => request<ApiKeyItem[]>("/v1/api-keys"),
+  create: (body: { name: string; expires_in_days: number | null }) =>
+    request<ApiKeyItem & { api_key: string }>("/v1/api-keys", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  revoke: (id: string) =>
+    request<{ id: string; status: string }>(`/v1/api-keys/${id}`, { method: "DELETE" }),
 };
 
 export const agents = {
@@ -1018,33 +1051,30 @@ export const network = {
 // Extended Enterprise Audit
 // ---------------------------------------------------------------------------
 
+export interface AuditLogFilters {
+  /** All actions of one kind, such as "agent". */
+  category?: string;
+  search?: string;
+  from?: string;
+  to?: string;
+}
+
+function auditQuery(filters: AuditLogFilters, extra: Record<string, string>): string {
+  const given = Object.entries(filters).filter(([, value]) => value);
+  return new URLSearchParams([...given, ...Object.entries(extra)]).toString();
+}
+
 export const enterpriseAudit = {
-  logs: (params?: {
-    actor_email?: string;
-    action?: string;
-    entity_type?: string;
-    from?: string;
-    to?: string;
-    search?: string;
-    limit?: number;
-    offset?: number;
-  }) => {
-    const q = new URLSearchParams();
-    if (params?.actor_email) q.set("actor_email", params.actor_email);
-    if (params?.action) q.set("action", params.action);
-    if (params?.entity_type) q.set("entity_type", params.entity_type);
-    if (params?.from) q.set("from", params.from);
-    if (params?.to) q.set("to", params.to);
-    if (params?.search) q.set("search", params.search);
-    if (params?.limit) q.set("limit", String(params.limit));
-    if (params?.offset) q.set("offset", String(params.offset));
-    const qs = q.toString();
-    return request<{ workspace_id: string; total: number; count: number; logs: EnterpriseAuditLogItem[] }>(
-      `/v1/audit/logs${qs ? `?${qs}` : ""}`
-    );
+  logs: (filters: AuditLogFilters, limit = 100) =>
+    request<{ workspace_id: string; total: number; count: number; logs: EnterpriseAuditLogItem[] }>(
+      `/v1/audit/logs?${auditQuery(filters, { limit: String(limit) })}`
+    ),
+  /** Saves the newest entries that match. Returns how many match in total, if the server says. */
+  exportCsv: async (filters: AuditLogFilters, limit: number) => {
+    const query = auditQuery(filters, { format: "csv", limit: String(limit) });
+    const headers = await download(`/v1/audit/logs/export?${query}`, "audit-log.csv");
+    return Number(headers.get("X-Total-Count")) || null;
   },
-  exportCsv: (limit = 1000) =>
-    download(`/v1/audit/logs/export?format=csv&limit=${limit}`, "audit-log.csv"),
 };
 
 // ---------------------------------------------------------------------------

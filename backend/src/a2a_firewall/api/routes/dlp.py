@@ -15,6 +15,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from a2a_firewall.api.deps import get_current_workspace_flexible
+from a2a_firewall.core.audit_logger import add_audit_entry, changes
 from a2a_firewall.core.dlp_engine import DLPEngine, DlpRule
 from a2a_firewall.core.vault import SecureTokenVault, create_dev_vault
 from a2a_firewall.db.database import get_db
@@ -148,6 +149,10 @@ async def get_policy(
     db: AsyncSession = Depends(get_db),
 ) -> list[PolicyResponse]:
     """List the tenant's current DLP policy rules."""
+    return await _policy(db, ws)
+
+
+async def _policy(db: AsyncSession, ws: Workspace) -> list[PolicyResponse]:
     result = await db.execute(select(DlpPolicy).where(DlpPolicy.workspace_id == ws.id))
     return [
         PolicyResponse(
@@ -159,6 +164,12 @@ async def get_policy(
         )
         for p in result.scalars().all()
     ]
+
+
+def _recorded_rules(rules: list[PolicyResponse]) -> dict[str, Any]:
+    """The rules in a fixed order, so that saving them unchanged is not a change."""
+    ordered = sorted(rules, key=lambda r: (r.data_class, r.destination, r.action))
+    return {"rules": [rule.model_dump() for rule in ordered]}
 
 
 @router.put("/policy", response_model=list[PolicyResponse])
@@ -174,6 +185,7 @@ async def put_policy(
         if rule.data_class not in VALID_CLASSES:
             raise HTTPException(status_code=422, detail=f"Invalid data class: {rule.data_class}")
 
+    before = await _policy(db, ws)
     await db.execute(delete(DlpPolicy).where(DlpPolicy.workspace_id == ws.id))
     for rule in body:
         db.add(
@@ -186,19 +198,20 @@ async def put_policy(
                 enabled=rule.enabled,
             )
         )
-    await db.commit()
-
-    result = await db.execute(select(DlpPolicy).where(DlpPolicy.workspace_id == ws.id))
-    return [
-        PolicyResponse(
-            data_class=p.data_class,
-            destination=p.destination,
-            action=p.action,
-            allowed_purposes=p.allowed_purposes or None,
-            enabled=p.enabled,
+    await db.flush()
+    after = await _policy(db, ws)
+    diff = changes(_recorded_rules(before), _recorded_rules(after))
+    if diff:
+        add_audit_entry(
+            db,
+            ws,
+            "dlp.policy_updated",
+            "dlp_policy",
+            description=f"Replaced the data protection rules ({len(before)} before, {len(after)} now)",
+            diff=diff,
         )
-        for p in result.scalars().all()
-    ]
+    await db.commit()
+    return after
 
 
 # ---------------------------------------------------------------------------
@@ -292,12 +305,12 @@ async def tokenize_text(
 async def detokenize_text(
     body: DetokenizeRequest,
     ws: Workspace = Depends(get_current_workspace_flexible),
+    db: AsyncSession = Depends(get_db),
 ) -> DetokenizeResponse:
     """Detokenize vault tokens in ``text`` back to their original values.
 
-    Restricted to **workspace API keys** (not agent keys): detokenization
-    reveals plaintext PII, so individual agents/n8n nodes cannot invoke it
-    directly. Requires ``purpose`` for the audit trail of each look-up.
+    This reveals personal data, so the audit log records who asked, how many
+    tokens they restored and the ``purpose`` they gave, but never the values.
     """
     import re
 
@@ -308,8 +321,10 @@ async def detokenize_text(
     # Find all vault tokens in the text
     token_pattern = re.compile(r"tok_[a-zA-Z0-9_]+_[A-Za-z0-9_-]{16,}")
     result = text
+    matches = list(token_pattern.finditer(text))
+    restored = 0
 
-    for match in reversed(list(token_pattern.finditer(text))):
+    for match in reversed(matches):
         token = match.group(0)
         try:
             original = vault.detokenize(
@@ -319,8 +334,20 @@ async def detokenize_text(
                 purpose=body.purpose,
             )
             result = result[: match.start()] + original + result[match.end() :]
+            restored += 1
         except KeyError:
             # Unknown or expired token — leave it in place
             pass
+
+    if matches:
+        add_audit_entry(
+            db,
+            ws,
+            "dlp.detokenized",
+            "dlp_token",
+            description=f"Restored {restored} of {len(matches)} tokens to their original values",
+            diff={"purpose": body.purpose},
+        )
+        await db.commit()
 
     return DetokenizeResponse(text=result)

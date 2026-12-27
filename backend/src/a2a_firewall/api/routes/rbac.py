@@ -16,7 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from a2a_firewall.api.access import MEMBER, member_for, member_permissions, role_permissions
 from a2a_firewall.api.deps import get_current_workspace
 from a2a_firewall.core.actor import get_actor
-from a2a_firewall.core.audit_logger import log_audit_event
+from a2a_firewall.core.audit_logger import add_audit_entry, changes
 from a2a_firewall.core.rbac_manager import (
     ALL_PERMISSIONS,
     STANDARD_ROLES,
@@ -179,17 +179,18 @@ async def create_custom_role(
         permissions=body.permissions,
     )
     db.add(role)
+    await db.flush()
+    add_audit_entry(
+        db,
+        ws,
+        "rbac.custom_role_created",
+        "role",
+        role.id,
+        f"Created custom role '{role.name}' with {len(role.permissions)} permissions",
+        {"permissions": role.permissions},
+    )
     await db.commit()
     await db.refresh(role)
-
-    await log_audit_event(
-        workspace_id=ws.id,
-        action="rbac.custom_role_created",
-        entity_type="role",
-        entity_id=str(role.id),
-        description=f"Created custom role '{role.name}' with {len(role.permissions)} permissions",
-        db=db,
-    )
 
     return {
         "id": str(role.id),
@@ -280,18 +281,18 @@ async def invite_member(
     )
     invite = _new_invite(member)
     db.add(member)
+    await db.flush()
+    add_audit_entry(
+        db,
+        ws,
+        "rbac.member_added",
+        "member",
+        member.id,
+        f"Added workspace member '{member.name}' ({member.email}) with role '{member.role}'",
+        {"email": member.email, "role": member.role, "permissions": member.permissions},
+    )
     await db.commit()
     await db.refresh(member)
-
-    await log_audit_event(
-        workspace_id=ws.id,
-        action="rbac.member_added",
-        entity_type="member",
-        entity_id=str(member.id),
-        description=f"Added workspace member '{member.name}' ({member.email}) with role '{member.role}'",
-        diff={"email": member.email, "role": member.role, "permissions": member.permissions},
-        db=db,
-    )
 
     return {
         "id": str(member.id),
@@ -315,16 +316,25 @@ async def renew_invite(
     if member.email.strip().lower() in await _joined_emails(ws.id, db):
         raise HTTPException(409, "This member has already joined.")
     invite = _new_invite(member)
-    await db.commit()
-    await log_audit_event(
-        workspace_id=ws.id,
-        action="rbac.invite_created",
-        entity_type="member",
-        entity_id=member_id,
-        description=f"Created an invite link for '{member.email}'",
-        db=db,
+    add_audit_entry(
+        db,
+        ws,
+        "rbac.invite_created",
+        "member",
+        member.id,
+        f"Created an invite link for '{member.email}'",
     )
+    await db.commit()
     return invite
+
+
+def _member_settings(member: WorkspaceMember) -> dict[str, Any]:
+    return {
+        "name": member.name,
+        "role": member.role,
+        "permissions": member.permissions,
+        "is_active": member.is_active,
+    }
 
 
 @router.patch("/members/{member_id}")
@@ -345,7 +355,7 @@ async def update_member(
         _check_known(body.permissions)
         _refuse_escalation(body.permissions)
 
-    before = {"role": member.role, "permissions": member.permissions, "is_active": member.is_active}
+    before = _member_settings(member)
 
     if body.name is not None:
         member.name = body.name
@@ -357,18 +367,17 @@ async def update_member(
         member.is_active = body.is_active
 
     member.updated_at = datetime.utcnow()
+    add_audit_entry(
+        db,
+        ws,
+        "rbac.member_updated",
+        "member",
+        member.id,
+        f"Updated member '{member.name}' ({member.email})",
+        changes(before, _member_settings(member)),
+    )
     await db.commit()
     await db.refresh(member)
-
-    await log_audit_event(
-        workspace_id=ws.id,
-        action="rbac.member_updated",
-        entity_type="member",
-        entity_id=str(member.id),
-        description=f"Updated member '{member.name}' ({member.email})",
-        diff={"before": before, "after": body.model_dump(exclude_unset=True)},
-        db=db,
-    )
 
     return {
         "id": str(member.id),
@@ -389,6 +398,14 @@ async def remove_member(
     """Remove a member from the workspace."""
     member = await _editable_member(member_id, ws, db)
     email_copy = member.email
+    add_audit_entry(
+        db,
+        ws,
+        "rbac.member_removed",
+        "member",
+        member.id,
+        f"Removed member '{email_copy}' from workspace",
+    )
     await db.delete(member)
     # Without this link their session stops working at once
     await db.execute(
@@ -401,14 +418,5 @@ async def remove_member(
         )
     )
     await db.commit()
-
-    await log_audit_event(
-        workspace_id=ws.id,
-        action="rbac.member_removed",
-        entity_type="member",
-        entity_id=member_id,
-        description=f"Removed member '{email_copy}' from workspace",
-        db=db,
-    )
 
     return {"status": "success", "removed_email": email_copy}

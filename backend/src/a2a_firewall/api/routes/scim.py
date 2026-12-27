@@ -18,7 +18,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from a2a_firewall.api.access import member_for
 from a2a_firewall.api.deps import get_current_workspace
-from a2a_firewall.core.audit_logger import log_audit_event
+from a2a_firewall.core.actor import Actor
+from a2a_firewall.core.audit_logger import add_audit_entry
 from a2a_firewall.core.security import hash_api_key
 from a2a_firewall.db.database import get_db
 from a2a_firewall.db.models import SCIMToken, Workspace, WorkspaceMember
@@ -28,6 +29,8 @@ router = APIRouter()
 SCIM_USER_SCHEMA = "urn:ietf:params:scim:schemas:core:2.0:User"
 SCIM_LIST_SCHEMA = "urn:ietf:params:scim:api:messages:2.0:ListResponse"
 SCIM_ERROR_SCHEMA = "urn:ietf:params:scim:api:messages:2.0:Error"
+
+IDENTITY_PROVIDER = Actor("Identity provider", "scim", role="none", permissions=frozenset())
 
 
 async def get_scim_workspace(
@@ -260,19 +263,19 @@ async def create_scim_user(
         )
         db.add(m)
 
+    await db.flush()
+    add_audit_entry(
+        db,
+        ws,
+        "scim.user_provisioned",
+        "member",
+        m.id,
+        f"SCIM provisioned user '{m.name}' ({m.email}) with role '{m.role}'",
+        {"role": m.role, "is_active": m.is_active},
+        actor=IDENTITY_PROVIDER,
+    )
     await db.commit()
     await db.refresh(m)
-
-    await log_audit_event(
-        workspace_id=ws.id,
-        action="scim.user_provisioned",
-        entity_type="member",
-        entity_id=str(m.id),
-        actor_email="scim_idp",
-        actor_type="scim",
-        description=f"SCIM provisioned user '{m.name}' ({m.email})",
-        db=db,
-    )
 
     return _to_scim_user(m)
 
@@ -349,19 +352,18 @@ async def patch_scim_user(
             m.role = val[0].get("value", m.role)
 
     m.updated_at = datetime.utcnow()
+    add_audit_entry(
+        db,
+        ws,
+        "scim.user_patched",
+        "member",
+        m.id,
+        f"SCIM patched user '{m.name}' (active={m.is_active})",
+        {"role": m.role, "is_active": m.is_active},
+        actor=IDENTITY_PROVIDER,
+    )
     await db.commit()
     await db.refresh(m)
-
-    await log_audit_event(
-        workspace_id=ws.id,
-        action="scim.user_patched",
-        entity_type="member",
-        entity_id=str(m.id),
-        actor_email="scim_idp",
-        actor_type="scim",
-        description=f"SCIM patched user '{m.name}' (active={m.is_active})",
-        db=db,
-    )
 
     return _to_scim_user(m)
 
@@ -387,20 +389,17 @@ async def delete_scim_user(
     )
     m = res.scalar_one_or_none()
     if m:
-        email = m.email
+        add_audit_entry(
+            db,
+            ws,
+            "scim.user_deleted",
+            "member",
+            m.id,
+            f"SCIM deleted user '{m.email}'",
+            actor=IDENTITY_PROVIDER,
+        )
         await db.delete(m)
         await db.commit()
-
-        await log_audit_event(
-            workspace_id=ws.id,
-            action="scim.user_deleted",
-            entity_type="member",
-            entity_id=user_id,
-            actor_email="scim_idp",
-            actor_type="scim",
-            description=f"SCIM deleted user '{email}'",
-            db=db,
-        )
 
     return Response(status_code=204)
 
@@ -430,17 +429,17 @@ async def generate_scim_token(
         name=body.name,
     )
     db.add(tok)
+    await db.flush()
+    add_audit_entry(
+        db,
+        ws,
+        "scim.token_generated",
+        "scim",
+        tok.id,
+        f"Generated SCIM token '{tok.name}'",
+    )
     await db.commit()
     await db.refresh(tok)
-
-    await log_audit_event(
-        workspace_id=ws.id,
-        action="scim.token_generated",
-        entity_type="scim",
-        entity_id=str(tok.id),
-        description=f"Generated SCIM token '{tok.name}'",
-        db=db,
-    )
 
     return {
         "id": str(tok.id),

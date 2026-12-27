@@ -15,7 +15,7 @@ from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from a2a_firewall.api.deps import get_current_workspace
-from a2a_firewall.core.audit_logger import log_audit_event
+from a2a_firewall.core.audit_logger import add_audit_entry, changes
 from a2a_firewall.core.spend_manager import (
     MODEL_COST_PER_MILLION_TOKENS,
     get_or_create_workspace_spend_limit,
@@ -26,6 +26,7 @@ from a2a_firewall.db.models import (
     AgentSpendLimit,
     SpendLedger,
     Workspace,
+    WorkspaceSpendLimit,
 )
 
 router = APIRouter()
@@ -97,6 +98,16 @@ async def get_spend_overview(
     }
 
 
+def _workspace_limits(limit: WorkspaceSpendLimit) -> dict[str, Any]:
+    return {
+        "monthly_budget_usd": limit.monthly_budget_usd,
+        "token_budget": limit.token_budget,
+        "hard_limit_action": limit.hard_limit_action,
+        "alert_threshold_pct": limit.alert_threshold_pct,
+        "reset_day_of_month": limit.reset_day_of_month,
+    }
+
+
 @router.patch("/workspace")
 async def update_workspace_spend(
     body: WorkspaceSpendUpdate,
@@ -105,12 +116,7 @@ async def update_workspace_spend(
 ) -> dict[str, Any]:
     """Update org-wide monthly budgets and spend limits."""
     limit = await get_or_create_workspace_spend_limit(ws.id, db)
-    before_state = {
-        "monthly_budget_usd": limit.monthly_budget_usd,
-        "token_budget": limit.token_budget,
-        "hard_limit_action": limit.hard_limit_action,
-        "alert_threshold_pct": limit.alert_threshold_pct,
-    }
+    before = _workspace_limits(limit)
 
     if body.monthly_budget_usd is not None:
         limit.monthly_budget_usd = body.monthly_budget_usd
@@ -126,27 +132,20 @@ async def update_workspace_spend(
         limit.reset_day_of_month = body.reset_day_of_month
 
     limit.updated_at = datetime.utcnow()
+    add_audit_entry(
+        db,
+        ws,
+        "spend.workspace_limit_updated",
+        "spend_limit",
+        limit.id,
+        f"Updated workspace spend limits: budget=${limit.monthly_budget_usd}, "
+        f"action={limit.hard_limit_action}",
+        changes(before, _workspace_limits(limit)),
+    )
     await db.commit()
     await db.refresh(limit)
 
-    await log_audit_event(
-        workspace_id=ws.id,
-        action="spend.workspace_limit_updated",
-        entity_type="spend_limit",
-        entity_id=str(limit.id),
-        description=f"Updated workspace spend limits: budget=${limit.monthly_budget_usd}, action={limit.hard_limit_action}",
-        diff={"before": before_state, "after": body.model_dump(exclude_unset=True)},
-        db=db,
-    )
-
-    return {
-        "workspace_id": str(ws.id),
-        "monthly_budget_usd": limit.monthly_budget_usd,
-        "token_budget": limit.token_budget,
-        "hard_limit_action": limit.hard_limit_action,
-        "alert_threshold_pct": limit.alert_threshold_pct,
-        "reset_day_of_month": limit.reset_day_of_month,
-    }
+    return {"workspace_id": str(ws.id), **_workspace_limits(limit)}
 
 
 @router.get("/agents")
@@ -186,6 +185,14 @@ async def list_agent_spend_limits(
     return result
 
 
+def _agent_limits(limit: AgentSpendLimit) -> dict[str, Any]:
+    return {
+        "monthly_budget_usd": limit.monthly_budget_usd,
+        "token_budget": limit.token_budget,
+        "is_active": limit.is_active,
+    }
+
+
 @router.put("/agents/{agent_id}")
 async def set_agent_spend_limit(
     agent_id: str,
@@ -210,6 +217,7 @@ async def set_agent_spend_limit(
         select(AgentSpendLimit).where(AgentSpendLimit.agent_id == agent_uuid)
     )
     lim = lim_res.scalar_one_or_none()
+    before = _agent_limits(lim) if lim else {}
 
     if lim is None:
         lim = AgentSpendLimit(
@@ -226,18 +234,18 @@ async def set_agent_spend_limit(
         lim.is_active = body.is_active
         lim.updated_at = datetime.utcnow()
 
+    await db.flush()
+    add_audit_entry(
+        db,
+        ws,
+        "spend.agent_limit_updated",
+        "agent_spend_limit",
+        lim.id,
+        f"Set spend limit for agent '{ag.name}': budget=${lim.monthly_budget_usd}",
+        changes(before, _agent_limits(lim)),
+    )
     await db.commit()
     await db.refresh(lim)
-
-    await log_audit_event(
-        workspace_id=ws.id,
-        action="spend.agent_limit_updated",
-        entity_type="agent_spend_limit",
-        entity_id=str(lim.id),
-        description=f"Set spend limit for agent '{ag.name}': budget=${lim.monthly_budget_usd}",
-        diff={"monthly_budget_usd": lim.monthly_budget_usd, "token_budget": lim.token_budget},
-        db=db,
-    )
 
     return {
         "agent_id": str(agent_uuid),

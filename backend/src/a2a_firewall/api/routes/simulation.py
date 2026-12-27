@@ -19,6 +19,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from a2a_firewall.api.deps import get_current_workspace
+from a2a_firewall.core.audit_logger import add_audit_entry
 from a2a_firewall.core.security import generate_api_key
 from a2a_firewall.db.database import get_db
 from a2a_firewall.db.models import Agent, AgentPermission, Workspace
@@ -141,7 +142,7 @@ async def _ensure_agents(workspace: Workspace, db: AsyncSession) -> dict[str, Ag
     existing = {a.name.lower(): a for a in result.scalars().all()}
 
     # Create any missing agents
-    created_any = False
+    created: list[str] = []
     for agent_def in DEFAULT_AGENTS:
         key = str(agent_def["name"]).lower()
         if key not in existing:
@@ -156,9 +157,16 @@ async def _ensure_agents(workspace: Workspace, db: AsyncSession) -> dict[str, Ag
             )
             db.add(agent)
             existing[key] = agent
-            created_any = True
+            created.append(agent.name)
 
-    if created_any:
+    if created:
+        add_audit_entry(
+            db,
+            workspace,
+            "agent.created",
+            "agent",
+            description=f"Registered simulation agents: {', '.join(created)}",
+        )
         await db.flush()
 
         name_to_id = {v.name.lower(): v.id for v in existing.values()}
@@ -329,6 +337,15 @@ async def run_simulation(
                     task_type=task_type,
                     allowed=True,
                 )
+            )
+            add_audit_entry(
+                db,
+                workspace,
+                "agent.permission_added",
+                "agent",
+                sender.id,
+                f"Allowed '{sender.name}' to send {task_type} tasks to '{receiver.name}' "
+                "for a simulation",
             )
             await db.flush()
 

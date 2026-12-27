@@ -8,9 +8,10 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from a2a_firewall.api.deps import get_current_workspace
-from a2a_firewall.core.actor import get_actor
+from a2a_firewall.core.actor import Actor, get_actor
+from a2a_firewall.core.audit_logger import add_audit_entry, changes
 from a2a_firewall.core.rbac_manager import expand
-from a2a_firewall.core.security import generate_api_key
+from a2a_firewall.core.security import generate_api_key, replace_workspace_key
 from a2a_firewall.db.database import get_db
 from a2a_firewall.db.models import Account, Workspace
 
@@ -38,6 +39,16 @@ async def register_workspace(
     raw_key, key_hash = generate_api_key("ws")
     ws = Workspace(name=body.name, admin_email=email, api_key_hash=key_hash)
     db.add(ws)
+    await db.flush()
+    add_audit_entry(
+        db,
+        ws,
+        "workspace.created",
+        "workspace",
+        ws.id,
+        f"Created the workspace '{ws.name}'",
+        actor=Actor(email, "user"),
+    )
     await db.commit()
     await db.refresh(ws)
     return {"workspace_id": str(ws.id), "api_key": raw_key, "name": ws.name}
@@ -59,6 +70,35 @@ async def get_my_workspace(
         "id": str(ws.id),
         "name": ws.name,
         "admin_email": ws.admin_email,
+        **workspace_settings(ws),
+        "created_at": str(ws.created_at),
+        "api_key_created_at": ws.api_key_created_at.isoformat() if ws.api_key_created_at else None,
+    }
+
+
+@router.post("/me/rotate-key")
+async def rotate_workspace_key(
+    ws: Workspace = Depends(get_current_workspace),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Replace the workspace key. The old one stops working at once.
+
+    Nothing else changes this key: it survives signing in and password changes.
+    """
+    raw_key = replace_workspace_key(ws)
+    add_audit_entry(
+        db, ws, "workspace.key_replaced", "workspace", ws.id, "Replaced the workspace key"
+    )
+    await db.commit()
+    return {
+        "id": str(ws.id),
+        "api_key": raw_key,
+        "message": "Workspace key replaced. Store it securely — it will not be displayed again.",
+    }
+
+
+def workspace_settings(ws: Workspace) -> dict[str, Any]:
+    return {
         "fail_mode": ws.fail_mode,
         "groq_threshold": ws.groq_threshold,
         "block_threshold": ws.block_threshold,
@@ -68,8 +108,22 @@ async def get_my_workspace(
         "industry": ws.industry,
         "compliance_frameworks": ws.compliance_frameworks or [],
         "ips_mode": ws.ips_mode or "block",
-        "created_at": str(ws.created_at),
     }
+
+
+def record_settings_change(db: AsyncSession, ws: Workspace, before: dict[str, Any]) -> None:
+    """Add an audit entry naming the settings that changed, if any did."""
+    diff = changes(before, workspace_settings(ws))
+    if diff:
+        add_audit_entry(
+            db,
+            ws,
+            "workspace.settings_updated",
+            "workspace",
+            ws.id,
+            f"Changed workspace settings: {', '.join(diff['after'])}",
+            diff,
+        )
 
 
 class WorkspaceUpdate(BaseModel):
@@ -91,6 +145,7 @@ async def update_my_workspace(
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     """Update workspace configuration (thresholds, fail_mode, default_deny)."""
+    before = workspace_settings(ws)
     if body.fail_mode is not None:
         if body.fail_mode not in ("open", "closed"):
             raise HTTPException(status_code=400, detail="fail_mode must be 'open' or 'closed'")
@@ -122,18 +177,7 @@ async def update_my_workspace(
                 status_code=400, detail=f"ips_mode must be one of: {', '.join(valid_modes)}"
             )
         ws.ips_mode = body.ips_mode
+    record_settings_change(db, ws, before)
     await db.commit()
     await db.refresh(ws)
-    return {
-        "id": str(ws.id),
-        "name": ws.name,
-        "fail_mode": ws.fail_mode,
-        "groq_threshold": ws.groq_threshold,
-        "block_threshold": ws.block_threshold,
-        "review_threshold": ws.review_threshold,
-        "default_deny": ws.default_deny,
-        "jurisdiction": ws.jurisdiction,
-        "industry": ws.industry,
-        "compliance_frameworks": ws.compliance_frameworks or [],
-        "ips_mode": ws.ips_mode or "block",
-    }
+    return {"id": str(ws.id), "name": ws.name, **workspace_settings(ws)}

@@ -15,7 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from a2a_firewall.api.deps import get_current_workspace
 from a2a_firewall.core.actor import get_actor
-from a2a_firewall.core.audit_logger import log_audit_event
+from a2a_firewall.core.audit_logger import add_audit_entry, changes
 from a2a_firewall.core.config import is_demo_email
 from a2a_firewall.core.network_security import (
     check_ip_allowlist,
@@ -138,6 +138,15 @@ async def list_ip_allowlist(
     ]
 
 
+def _entry_settings(entry: IpAllowlistEntry) -> dict[str, Any]:
+    return {
+        "label": entry.label,
+        "scope": entry.scope,
+        "is_enabled": entry.is_enabled,
+        "expires_at": entry.expires_at.isoformat() if entry.expires_at else None,
+    }
+
+
 @router.post("/ip-allowlist")
 async def add_ip_allowlist_entry(
     body: IpAllowlistCreate,
@@ -168,18 +177,17 @@ async def add_ip_allowlist_entry(
     db.add(entry)
     await db.flush()
     await _refuse_self_lockout(request, ws.id, db)
+    add_audit_entry(
+        db,
+        ws,
+        "network.ip_allowlist_added",
+        "ip_allowlist",
+        entry.id,
+        f"Added IP allowlist entry '{entry.label}' ({entry.cidr_or_ip})",
+        {"cidr_or_ip": entry.cidr_or_ip, "scope": entry.scope},
+    )
     await db.commit()
     await db.refresh(entry)
-
-    await log_audit_event(
-        workspace_id=ws.id,
-        action="network.ip_allowlist_added",
-        entity_type="ip_allowlist",
-        entity_id=str(entry.id),
-        description=f"Added IP allowlist entry '{entry.label}' ({entry.cidr_or_ip})",
-        diff={"cidr_or_ip": entry.cidr_or_ip, "scope": entry.scope},
-        db=db,
-    )
 
     return {
         "id": str(entry.id),
@@ -214,6 +222,7 @@ async def update_ip_allowlist_entry(
     if not entry:
         raise HTTPException(404, "IP allowlist entry not found")
 
+    before = _entry_settings(entry)
     if body.label is not None:
         entry.label = body.label
     if body.scope is not None:
@@ -226,17 +235,17 @@ async def update_ip_allowlist_entry(
 
     await db.flush()
     await _refuse_self_lockout(request, ws.id, db)
+    add_audit_entry(
+        db,
+        ws,
+        "network.ip_allowlist_updated",
+        "ip_allowlist",
+        entry.id,
+        f"Updated IP allowlist entry '{entry.label}' (enabled={entry.is_enabled})",
+        changes(before, _entry_settings(entry)),
+    )
     await db.commit()
     await db.refresh(entry)
-
-    await log_audit_event(
-        workspace_id=ws.id,
-        action="network.ip_allowlist_updated",
-        entity_type="ip_allowlist",
-        entity_id=str(entry.id),
-        description=f"Updated IP allowlist entry '{entry.label}' (enabled={entry.is_enabled})",
-        db=db,
-    )
 
     return {
         "id": str(entry.id),
@@ -270,20 +279,18 @@ async def delete_ip_allowlist_entry(
     if not entry:
         raise HTTPException(404, "IP allowlist entry not found")
 
-    label = entry.label
+    add_audit_entry(
+        db,
+        ws,
+        "network.ip_allowlist_deleted",
+        "ip_allowlist",
+        entry.id,
+        f"Deleted IP allowlist entry '{entry.label}' ({entry.cidr_or_ip})",
+    )
     await db.delete(entry)
     await db.flush()
     await _refuse_self_lockout(request, ws.id, db)
     await db.commit()
-
-    await log_audit_event(
-        workspace_id=ws.id,
-        action="network.ip_allowlist_deleted",
-        entity_type="ip_allowlist",
-        entity_id=entry_id,
-        description=f"Deleted IP allowlist entry '{label}'",
-        db=db,
-    )
 
     return {"status": "success", "deleted_id": entry_id}
 
@@ -307,15 +314,14 @@ async def open_dashboard(
     await db.execute(
         update(IpAllowlistEntry).where(*active, IpAllowlistEntry.scope == "all").values(scope="api")
     )
-    await db.commit()
-
-    await log_audit_event(
-        workspace_id=ws.id,
-        action="network.dashboard_opened",
-        entity_type="ip_allowlist",
+    add_audit_entry(
+        db,
+        ws,
+        "network.dashboard_opened",
+        "ip_allowlist",
         description="Opened the dashboard to every network",
-        db=db,
     )
+    await db.commit()
     return {"status": "success"}
 
 
@@ -387,18 +393,18 @@ async def create_network_rule(
         is_active=True,
     )
     db.add(rule)
+    await db.flush()
+    add_audit_entry(
+        db,
+        ws,
+        "network.rule_created",
+        "network_rule",
+        rule.id,
+        f"Created network rule '{rule.name}' ({rule.action} from {rule.source_cidr})",
+        body.model_dump(mode="json"),
+    )
     await db.commit()
     await db.refresh(rule)
-
-    await log_audit_event(
-        workspace_id=ws.id,
-        action="network.rule_created",
-        entity_type="network_rule",
-        entity_id=str(rule.id),
-        description=f"Created network rule '{rule.name}' ({rule.action} from {rule.source_cidr})",
-        diff=body.model_dump(),
-        db=db,
-    )
 
     return {
         "id": str(rule.id),
@@ -432,18 +438,16 @@ async def delete_network_rule(
     if not rule:
         raise HTTPException(404, "Network rule not found")
 
-    name = rule.name
+    add_audit_entry(
+        db,
+        ws,
+        "network.rule_deleted",
+        "network_rule",
+        rule.id,
+        f"Deleted network rule '{rule.name}' ({rule.action} from {rule.source_cidr})",
+    )
     await db.delete(rule)
     await db.commit()
-
-    await log_audit_event(
-        workspace_id=ws.id,
-        action="network.rule_deleted",
-        entity_type="network_rule",
-        entity_id=rule_id,
-        description=f"Deleted network rule '{name}'",
-        db=db,
-    )
 
     return {"status": "success", "deleted_id": rule_id}
 

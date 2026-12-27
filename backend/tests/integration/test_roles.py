@@ -6,12 +6,13 @@ They need TEST_DATABASE_URL + TEST_BACKEND_URL and auto-skip without them.
 from __future__ import annotations
 
 import os
-import uuid
 from collections.abc import Iterator
 from typing import Any
 
 import httpx
 import pytest
+
+from tests.integration.team import Headers, Team, bearer, session
 
 BACKEND_URL = os.environ.get("TEST_BACKEND_URL", "")
 
@@ -23,7 +24,6 @@ pytestmark = [
     ),
 ]
 
-Headers = dict[str, str]
 NOWHERE = "00000000-0000-0000-0000-000000000000"
 
 
@@ -31,91 +31,6 @@ NOWHERE = "00000000-0000-0000-0000-000000000000"
 def http() -> Iterator[httpx.Client]:
     with httpx.Client(base_url=BACKEND_URL, timeout=20.0) as c:
         yield c
-
-
-def _email(name: str) -> str:
-    return f"{name}-{uuid.uuid4().hex}@example.com"
-
-
-def _bearer(token: str) -> Headers:
-    return {"Authorization": f"Bearer {token}"}
-
-
-def _session(body: dict[str, Any]) -> Headers:
-    """What the dashboard sends for someone who only has a session."""
-    return {**_bearer(body["session_token"]), "X-Session-Token": body["session_token"]}
-
-
-class Team:
-    """A workspace, its owner, and helpers to bring people in."""
-
-    def __init__(self, http: httpx.Client) -> None:
-        self.http = http
-        self.owner_email = _email("owner")
-        r = http.post(
-            "/v1/auth/register",
-            json={
-                "email": self.owner_email,
-                "password": "owner-password",
-                "workspace_name": "Acme",
-            },
-        )
-        r.raise_for_status()
-        body = r.json()
-        self.id = body["workspace_id"]
-        self.key = _bearer(body["api_key"])
-        # The dashboard sends the owner's key and session together
-        self.owner = {**self.key, "X-Session-Token": body["session_token"]}
-        self.owner_session = _session(body)
-
-    def invite(self, role: str = "viewer", **extra: Any) -> httpx.Response:
-        by = extra.pop("by", self.owner)
-        body = {"email": _email(role.replace(" ", "")), "name": role, "role": role, **extra}
-        return self.http.post("/v1/rbac/members", headers=by, json=body)
-
-    def accept(self, token: str, password: str = "member-password") -> httpx.Response:
-        return self.http.post("/v1/auth/invite/accept", json={"token": token, "password": password})
-
-    def join(self, role: str = "viewer", **extra: Any) -> tuple[Headers, dict[str, Any]]:
-        invited = self.invite(role, **extra)
-        invited.raise_for_status()
-        joined = self.accept(invited.json()["invite_token"])
-        joined.raise_for_status()
-        return _session(joined.json()), invited.json()
-
-    def members(self) -> dict[str, dict[str, Any]]:
-        r = self.http.get("/v1/rbac/members", headers=self.owner)
-        r.raise_for_status()
-        return {m["email"]: m for m in r.json()}
-
-    def held_message(self) -> str:
-        """Make the firewall hold a message for review and return its token."""
-        agents = {}
-        for name in ("sender", "receiver"):
-            r = self.http.post("/v1/agents", headers=self.owner, json={"name": name})
-            r.raise_for_status()
-            agents[name] = r.json()
-        self.http.patch(
-            "/v1/workspaces/me", headers=self.owner, json={"default_deny": False}
-        ).raise_for_status()
-        self.http.post(
-            "/v1/policies",
-            headers=self.owner,
-            json={"priority": 1, "name": "needs-human", "action": "review"},
-        ).raise_for_status()
-        r = self.http.post(
-            "/v1/firewall/inspect",
-            headers=_bearer(agents["sender"]["api_key"]),
-            json={
-                "task_id": str(uuid.uuid4()),
-                "receiver_agent_id": agents["receiver"]["agent_id"],
-                "task_type": "research",
-                "payload": {"query": "hello"},
-            },
-        )
-        r.raise_for_status()
-        assert r.json()["decision"] == "review"
-        return r.json()["review_token"]
 
 
 @pytest.fixture
@@ -312,7 +227,7 @@ def test_being_invited_does_not_let_a_stranger_in(http: httpx.Client, team: Team
     r = http.post(
         "/v1/auth/register", json={"email": invited["email"], "password": "strangers-password"}
     )
-    stranger = _session(r.json())
+    stranger = session(r.json())
     assert r.json()["workspace_id"] != team.id
     r = http.get("/v1/workspaces/me", headers={**stranger, "X-Workspace-Id": team.id})
     assert r.status_code == 403
@@ -332,13 +247,13 @@ def test_existing_user_joins_and_keeps_their_own_workspace(http: httpx.Client, t
     assert team.accept(token, password="wrong-password").status_code == 401
     r = team.accept(token, password="owner-password")
     assert r.status_code == 200
-    session = _session(r.json())
+    joined = session(r.json())
 
     mine = {
-        w["id"]: w["role"] for w in http.get("/v1/auth/me", headers=session).json()["workspaces"]
+        w["id"]: w["role"] for w in http.get("/v1/auth/me", headers=joined).json()["workspaces"]
     }
     assert mine == {other.id: "owner", team.id: "viewer"}
-    in_team, at_home = ({**session, "X-Workspace-Id": w} for w in (team.id, other.id))
+    in_team, at_home = ({**joined, "X-Workspace-Id": w} for w in (team.id, other.id))
     assert _denied_by_role(http.post("/v1/policies", headers=in_team, json={}))
     assert http.post("/v1/api-keys", headers=at_home, json={"name": "k"}).status_code == 200
 
@@ -454,7 +369,7 @@ def test_dashboard_can_be_opened_to_every_network_again(team: Team) -> None:
     assert r.status_code == 200
     assert team.http.get("/v1/agents", headers=away).status_code == 200
     r = team.http.post(
-        "/v1/firewall/inspect", headers={**_bearer(agent["api_key"]), **CAFE}, json={}
+        "/v1/firewall/inspect", headers={**bearer(agent["api_key"]), **CAFE}, json={}
     )
     assert r.status_code == 403, "agents must stay limited"
     assert "IP_FORBIDDEN" in r.text
@@ -463,7 +378,7 @@ def test_dashboard_can_be_opened_to_every_network_again(team: Team) -> None:
 def test_visitors_cannot_shut_each_other_out_of_the_demo(http: httpx.Client) -> None:
     demo = {"email": "admin@a2afirewall.dev", "password": "admin12345"}
     login = http.post("/v1/auth/login", json=demo)
-    owner = _session(login.json())
+    owner = session(login.json())
 
     for scope in ("dashboard", "all"):
         assert _allow(http, owner, "198.51.100.7", scope=scope).status_code == 403

@@ -13,6 +13,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from a2a_firewall.api.deps import get_current_agent, get_current_workspace
+from a2a_firewall.core.audit_logger import add_audit_entry
 from a2a_firewall.core.config import settings
 from a2a_firewall.core.delegation import generate_root_key
 from a2a_firewall.core.identity import (
@@ -143,6 +144,15 @@ async def register_agent_identity(
         card_expires_at=datetime.fromtimestamp(card.expires_at, tz=UTC),
     )
     db.add(identity)
+    add_audit_entry(
+        db,
+        workspace,
+        "agent.identity_registered",
+        "agent",
+        agent.id,
+        f"Registered the public signing key of agent '{agent.name}'",
+        {"public_key": body.public_key},
+    )
     await db.commit()
 
     return RegisterIdentityResponse(

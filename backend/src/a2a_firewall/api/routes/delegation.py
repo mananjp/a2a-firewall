@@ -10,6 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from a2a_firewall.api.deps import get_current_workspace
+from a2a_firewall.core.audit_logger import add_audit_entry
 from a2a_firewall.core.delegation import (
     attenuate_token,
     check_capability,
@@ -95,6 +96,16 @@ async def mint_delegation_token(
 
     initial = body.initial_caveats or [f"workspace_id={workspace.id}"]
     token = mint_token(root_key, str(workspace.id), body.agent_id, initial)
+    add_audit_entry(
+        db,
+        workspace,
+        "delegation.token_minted",
+        "agent",
+        agent.id,
+        f"Issued a delegation token to agent '{agent.name}'",
+        {"limits": initial},
+    )
+    await db.commit()
 
     return MintTokenResponse(
         token=token.to_dict(),

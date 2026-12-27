@@ -11,6 +11,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from a2a_firewall.api.deps import get_current_workspace
+from a2a_firewall.core.audit_logger import add_audit_entry
 from a2a_firewall.core.workflow_engine import (
     WorkflowNode,
     WorkflowState,
@@ -152,6 +153,14 @@ async def quarantine_workflow(
         row.quarantined = True
         row.anomalies = [a.to_dict() for a in state.anomalies]
 
+    add_audit_entry(
+        db,
+        workspace,
+        "workflow.quarantined",
+        "workflow",
+        root_uuid,
+        f"Quarantined a workflow of {state.node_count} tasks",
+    )
     await db.commit()
     return QuarantineResponse(
         root_task_id=root_task_id,

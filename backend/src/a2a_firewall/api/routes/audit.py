@@ -2,21 +2,22 @@
 
 from __future__ import annotations
 
-import contextlib
 import csv
 import io
+import json
 import uuid
-from datetime import datetime
+from collections.abc import Sequence
+from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import Response
-from sqlalchemy import select
+from sqlalchemy import ColumnElement, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from a2a_firewall.api.deps import get_current_workspace
 from a2a_firewall.db.database import get_db
-from a2a_firewall.db.models import Agent, DelegationChain, Task, Workspace
+from a2a_firewall.db.models import Agent, AuditLog, DelegationChain, Task, Workspace
 
 router = APIRouter()
 
@@ -157,10 +158,9 @@ async def export_delegation_chains(
         )
 
     if format.lower() == "csv":
-        output = io.StringIO()
-        writer = csv.DictWriter(
-            output,
-            fieldnames=[
+        return _csv_response(
+            f"delegation_audit_{ws.id}.csv",
+            [
                 "timestamp",
                 "task_id",
                 "sender_id",
@@ -172,15 +172,7 @@ async def export_delegation_chains(
                 "signature_valid",
                 "chain_hash",
             ],
-        )
-        writer.writeheader()
-        for ev in events:
-            writer.writerow(ev)
-
-        return Response(
-            content=output.getvalue(),
-            media_type="text/csv",
-            headers={"Content-Disposition": f"attachment; filename=delegation_audit_{ws.id}.csv"},
+            events,
         )
 
     return {
@@ -195,52 +187,70 @@ async def export_delegation_chains(
 # ---------------------------------------------------------------------------
 
 
+class LogFilters:
+    """The filters shared by the audit log and its export."""
+
+    def __init__(
+        self,
+        actor_email: str | None = Query(None, description="Part of a person's or key's name"),
+        action: str | None = Query(None, description="An exact action, such as agent.suspended"),
+        category: str | None = Query(None, description="All actions of a kind, such as agent"),
+        entity_type: str | None = Query(None),
+        from_date: datetime | None = Query(None, alias="from", description="UTC if no offset"),
+        to_date: datetime | None = Query(None, alias="to", description="UTC if no offset"),
+        search: str | None = Query(None),
+    ) -> None:
+        def utc(value: datetime) -> datetime:
+            return value if value.tzinfo else value.replace(tzinfo=UTC)
+
+        self.conditions: list[ColumnElement[bool]] = []
+        if actor_email:
+            self.conditions.append(AuditLog.actor_email.icontains(actor_email, autoescape=True))
+        if action:
+            self.conditions.append(AuditLog.action == action)
+        if category:
+            self.conditions.append(AuditLog.action.startswith(f"{category}.", autoescape=True))
+        if entity_type:
+            self.conditions.append(AuditLog.entity_type == entity_type)
+        if from_date:
+            self.conditions.append(AuditLog.created_at >= utc(from_date))
+        if to_date:
+            self.conditions.append(AuditLog.created_at <= utc(to_date))
+        if search:
+            self.conditions.append(
+                or_(
+                    AuditLog.description.icontains(search, autoescape=True),
+                    AuditLog.action.icontains(search, autoescape=True),
+                    AuditLog.actor_email.icontains(search, autoescape=True),
+                )
+            )
+
+    async def fetch(
+        self, db: AsyncSession, ws: Workspace, limit: int, offset: int = 0
+    ) -> tuple[int, Sequence[AuditLog]]:
+        """How many entries match, and one page of them, newest first."""
+        where = (AuditLog.workspace_id == ws.id, *self.conditions)
+        total = await db.scalar(select(func.count()).select_from(AuditLog).where(*where))
+        page = await db.execute(
+            select(AuditLog)
+            .where(*where)
+            .order_by(AuditLog.created_at.desc(), AuditLog.id)
+            .limit(limit)
+            .offset(offset)
+        )
+        return total or 0, page.scalars().all()
+
+
 @router.get("/logs")
 async def list_enterprise_audit_logs(
-    actor_email: str | None = Query(None),
-    action: str | None = Query(None),
-    entity_type: str | None = Query(None),
-    from_date: str | None = Query(None, alias="from"),
-    to_date: str | None = Query(None, alias="to"),
-    search: str | None = Query(None),
+    filters: LogFilters = Depends(),
     limit: int = Query(100, ge=1, le=1000),
     offset: int = Query(0, ge=0),
     ws: Workspace = Depends(get_current_workspace),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    """Query enterprise system audit logs with rich multi-attribute filtering."""
-    from a2a_firewall.db.models import AuditLog
-
-    stmt = select(AuditLog).where(AuditLog.workspace_id == ws.id)
-
-    if actor_email:
-        stmt = stmt.where(AuditLog.actor_email.ilike(f"%{actor_email}%"))
-    if action:
-        stmt = stmt.where(AuditLog.action == action)
-    if entity_type:
-        stmt = stmt.where(AuditLog.entity_type == entity_type)
-    if from_date:
-        with contextlib.suppress(ValueError):
-            stmt = stmt.where(AuditLog.created_at >= datetime.fromisoformat(from_date))
-    if to_date:
-        with contextlib.suppress(ValueError):
-            stmt = stmt.where(AuditLog.created_at <= datetime.fromisoformat(to_date))
-    if search:
-        stmt = stmt.where(
-            (AuditLog.description.ilike(f"%{search}%"))
-            | (AuditLog.action.ilike(f"%{search}%"))
-            | (AuditLog.actor_email.ilike(f"%{search}%"))
-        )
-
-    stmt = stmt.order_by(AuditLog.created_at.desc()).limit(limit).offset(offset)
-    res = await db.execute(stmt)
-    logs = res.scalars().all()
-
-    # Total count query
-    count_stmt = select(AuditLog.id).where(AuditLog.workspace_id == ws.id)
-    count_res = await db.execute(count_stmt)
-    total_count = len(count_res.scalars().all())
-
+    """Search the audit log: who changed what, when and from where."""
+    total, logs = await filters.fetch(db, ws, limit, offset)
     items = [
         {
             "id": str(log.id),
@@ -258,10 +268,9 @@ async def list_enterprise_audit_logs(
         }
         for log in logs
     ]
-
     return {
         "workspace_id": str(ws.id),
-        "total": total_count,
+        "total": total,
         "count": len(items),
         "logs": items,
     }
@@ -269,23 +278,18 @@ async def list_enterprise_audit_logs(
 
 @router.get("/logs/export")
 async def export_enterprise_audit_logs(
+    filters: LogFilters = Depends(),
     format: str = Query("json", description="json or csv"),
-    limit: int = Query(500, ge=1, le=5000),
+    limit: int = Query(10_000, ge=1, le=50_000),
     ws: Workspace = Depends(get_current_workspace),
     db: AsyncSession = Depends(get_db),
 ) -> Any:
-    """Export enterprise audit logs for compliance filings and external SIEM ingestion."""
-    from a2a_firewall.db.models import AuditLog
+    """Export the audit log for an auditor or a SIEM, newest entries first.
 
-    stmt = (
-        select(AuditLog)
-        .where(AuditLog.workspace_id == ws.id)
-        .order_by(AuditLog.created_at.desc())
-        .limit(limit)
-    )
-    res = await db.execute(stmt)
-    logs = res.scalars().all()
-
+    `total` (in CSV: the X-Total-Count header) says how many entries match. If
+    that is more than were exported, choose a shorter period or a higher limit.
+    """
+    total, logs = await filters.fetch(db, ws, limit)
     items = [
         {
             "timestamp": log.created_at.isoformat() if log.created_at else "",
@@ -295,40 +299,51 @@ async def export_enterprise_audit_logs(
             "entity_type": log.entity_type,
             "entity_id": log.entity_id or "",
             "description": log.description or "",
+            "changes": log.diff or {},
             "ip_address": log.ip_address or "",
             "status": log.status,
         }
         for log in logs
     ]
-
     if format.lower() == "csv":
-        output = io.StringIO()
-        writer = csv.DictWriter(
-            output,
-            fieldnames=[
-                "timestamp",
-                "actor",
-                "actor_type",
-                "action",
-                "entity_type",
-                "entity_id",
-                "description",
-                "ip_address",
-                "status",
-            ],
-        )
-        writer.writeheader()
-        for it in items:
-            writer.writerow(it)
-
-        return Response(
-            content=output.getvalue(),
-            media_type="text/csv",
-            headers={"Content-Disposition": f"attachment; filename=enterprise_audit_{ws.id}.csv"},
-        )
-
+        columns = [
+            "timestamp",
+            "actor",
+            "actor_type",
+            "action",
+            "entity_type",
+            "entity_id",
+            "description",
+            "changes",
+            "ip_address",
+            "status",
+        ]
+        response = _csv_response(f"enterprise_audit_{ws.id}.csv", columns, items)
+        response.headers["X-Total-Count"] = str(total)
+        return response
     return {
         "workspace_id": str(ws.id),
+        "total": total,
         "exported_count": len(items),
         "logs": items,
     }
+
+
+def _csv_response(filename: str, columns: list[str], rows: list[dict[str, Any]]) -> Response:
+    def cell(value: Any) -> Any:
+        if isinstance(value, dict):
+            value = json.dumps(value) if value else ""
+        # A spreadsheet runs text like "=1+1" as a formula. A quote in front stops that.
+        if isinstance(value, str) and value.startswith(("=", "+", "-", "@", "\t", "\r")):
+            return f"'{value}"
+        return value
+
+    output = io.StringIO()
+    writer = csv.DictWriter(output, fieldnames=columns)
+    writer.writeheader()
+    writer.writerows({name: cell(row[name]) for name in columns} for row in rows)
+    return Response(
+        content=output.getvalue(),
+        media_type="text/csv",
+        headers={"Content-Disposition": f"attachment; filename={filename}"},
+    )

@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from a2a_firewall.api.access import OWNER, authorize_session
 from a2a_firewall.core.actor import Actor, set_actor
+from a2a_firewall.core.audit_logger import add_audit_entry
 from a2a_firewall.core.config import settings
 from a2a_firewall.core.jwt_auth import decode_access_token
 from a2a_firewall.core.security import generate_api_key, hash_api_key
@@ -104,6 +105,10 @@ async def _workspace_for_session(
     return result.scalar_one_or_none()
 
 
+def _set_agent_actor(agent: Agent) -> None:
+    set_actor(Actor(f"Agent '{agent.name}'", "agent", role="agent", permissions=frozenset()))
+
+
 async def _set_key_actor(
     ws: Workspace, x_session_token: str | None, request: Request | None, db: AsyncSession
 ) -> None:
@@ -155,6 +160,7 @@ async def get_current_agent(
     if agent:
         if agent.status == "suspended":
             raise HTTPException(status_code=403, detail="Agent suspended")
+        _set_agent_actor(agent)
         return agent
 
     # Normalize optional headers for direct function calls and tests
@@ -214,8 +220,16 @@ async def get_current_agent(
         status="active",
     )
     db.add(agent)
+    await db.flush()
+    add_audit_entry(
+        db,
+        ws,
+        "agent.created",
+        "agent",
+        agent.id,
+        f"Registered agent '{agent.name}' automatically, because there was no agent yet",
+    )
     await db.commit()
-    await db.refresh(agent)
     return agent
 
 
@@ -328,9 +342,7 @@ async def get_current_workspace(
         ws_res = await db.execute(select(Workspace).where(Workspace.id == agent.workspace_id))
         ws = ws_res.scalar_one_or_none()
         if ws:
-            set_actor(
-                Actor(f"Agent '{agent.name}'", "agent", role="agent", permissions=frozenset())
-            )
+            _set_agent_actor(agent)
             if x_workspace_id:
                 try:
                     if ws.id != uuid.UUID(x_workspace_id):
@@ -344,6 +356,11 @@ async def get_current_workspace(
             return ws
 
     raise HTTPException(status_code=401, detail="Invalid workspace key")
+
+
+def _acting(account: Account) -> Account:
+    set_actor(Actor(account.email, "user", account.id))
+    return account
 
 
 async def get_current_account(
@@ -372,7 +389,7 @@ async def get_current_account(
                     result = await db.execute(select(Account).where(Account.id == account_id))
                     account = result.scalar_one_or_none()
                     if account:
-                        return account
+                        return _acting(account)
                 except (ValueError, TypeError):
                     pass
 
@@ -381,7 +398,7 @@ async def get_current_account(
                 acc_by_email = await db.execute(select(Account).where(Account.email == email))
                 account = acc_by_email.scalar_one_or_none()
                 if account:
-                    return account
+                    return _acting(account)
                 if email == "admin@a2afirewall.dev" and settings.ENABLE_DEMO_PERSONAS:
                     account = Account(
                         email="admin@a2afirewall.dev",
@@ -390,7 +407,7 @@ async def get_current_account(
                     )
                     db.add(account)
                     await db.commit()
-                    return account
+                    return _acting(account)
 
     # 2. Try looking up workspace by API key (token or x_workspace_key) and resolving linked account
     keys_to_try = [token]
@@ -402,6 +419,7 @@ async def get_current_account(
         ws_result = await db.execute(select(Workspace).where(Workspace.api_key_hash == key_hash))
         ws = ws_result.scalar_one_or_none()
         if ws:
+            set_actor(Actor("Workspace key", "workspace_key"))
             # Check linked account in account_workspaces
             link_result = await db.execute(
                 select(Account)
@@ -521,9 +539,7 @@ async def get_current_workspace_flexible(
         ws_res = await db.execute(select(Workspace).where(Workspace.id == agent.workspace_id))
         ws = ws_res.scalar_one_or_none()
         if ws:
-            set_actor(
-                Actor(f"Agent '{agent.name}'", "agent", role="agent", permissions=frozenset())
-            )
+            _set_agent_actor(agent)
             if x_workspace_id:
                 try:
                     if ws.id != uuid.UUID(x_workspace_id):
