@@ -19,7 +19,7 @@ from argon2 import PasswordHasher
 from argon2.exceptions import VerifyMismatchError
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, EmailStr
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from a2a_firewall.api.deps import get_current_account
@@ -52,6 +52,10 @@ class RegisterRequest(BaseModel):
 class ChangePasswordRequest(BaseModel):
     email: EmailStr
     current_password: str
+    new_password: str
+
+
+class SetPasswordRequest(BaseModel):
     new_password: str
 
 
@@ -89,6 +93,50 @@ def _verify_password(password_hash: str, password: str) -> bool:
         return False
 
 
+async def _workspace_for_email(db: AsyncSession, email: str) -> Workspace | None:
+    """Find the workspace owned by an email, whatever its capitalisation.
+
+    Older rows may hold capitals. If two rows differ only by case, the first one
+    registered is the real owner's.
+    """
+    result = await db.execute(
+        select(Workspace)
+        .where(func.lower(Workspace.admin_email) == email.strip().lower())
+        .order_by(Workspace.created_at.asc())
+        .limit(1)
+    )
+    return result.scalar_one_or_none()
+
+
+async def _account_for_email(db: AsyncSession, email: str) -> Account | None:
+    result = await db.execute(
+        select(Account)
+        .where(func.lower(Account.email) == email.strip().lower())
+        .order_by(Account.created_at.asc())
+        .limit(1)
+    )
+    return result.scalar_one_or_none()
+
+
+def _check_password(stored_hash: str | None, password: str | None) -> None:
+    """Reject the login unless the password matches the stored one.
+
+    With no stored password there is nothing to check against, so the email
+    alone must not be enough to get in (local development excepted).
+    """
+    if stored_hash:
+        if not password or not _verify_password(stored_hash, password):
+            raise HTTPException(status_code=401, detail="Invalid email or password.")
+    elif not settings.DEBUG:
+        raise HTTPException(
+            status_code=401,
+            detail=(
+                "This workspace has no password yet. Sign in with your workspace key "
+                "or GitHub, then set a password from the dashboard."
+            ),
+        )
+
+
 async def _ensure_account_and_link(
     db: AsyncSession,
     email: str,
@@ -101,8 +149,7 @@ async def _ensure_account_and_link(
 ) -> tuple[Account, str]:
     """Ensure Account exists, link to Workspace, and return (Account, jwt_session_token)."""
     clean_email = email.strip().lower()
-    account_res = await db.execute(select(Account).where(Account.email == clean_email))
-    account = account_res.scalar_one_or_none()
+    account = await _account_for_email(db, clean_email)
 
     # Determine default tier: admin persona gets full enterprise access, others get tier-specific or free
     default_tier = "free"
@@ -171,22 +218,22 @@ async def _ensure_account_and_link(
 async def register(body: RegisterRequest, db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
     """Create a new workspace with email + password authentication and SaaS Account."""
     _validate_password(body.password)
+    email = body.email.strip().lower()
 
-    # Check for existing workspace
-    result = await db.execute(select(Workspace).where(Workspace.admin_email == body.email))
-    if result.scalar_one_or_none():
+    # The new session belongs to this email's account, so the account must be new too
+    if await _workspace_for_email(db, email) or await _account_for_email(db, email):
         raise HTTPException(
             status_code=409,
-            detail="A workspace with this email already exists.",
+            detail="An account with this email already exists. Sign in instead.",
         )
 
-    workspace_name = body.workspace_name or f"{body.email.split('@')[0]}'s workspace"
+    workspace_name = body.workspace_name or f"{email.split('@')[0]}'s workspace"
     new_raw, new_hash = generate_api_key("ws")
     pw_hash = _hash_password(body.password)
 
     ws = Workspace(
         name=workspace_name,
-        admin_email=body.email,
+        admin_email=email,
         api_key_hash=new_hash,
         password_hash=pw_hash,
     )
@@ -195,7 +242,7 @@ async def register(body: RegisterRequest, db: AsyncSession = Depends(get_db)) ->
 
     account, session_token = await _ensure_account_and_link(
         db=db,
-        email=body.email,
+        email=email,
         ws=ws,
         password_hash=pw_hash,
         full_name=body.full_name,
@@ -350,22 +397,16 @@ async def login(body: LoginRequest, db: AsyncSession = Depends(get_db)) -> dict[
         }
 
     # ── STANDARD USER LOGIN (FREE TIER DEFAULT) ──
-    result = await db.execute(select(Workspace).where(Workspace.admin_email == clean_email))
-    ws = result.scalar_one_or_none()
+    ws = await _workspace_for_email(db, clean_email)
+    existing_account = await _account_for_email(db, clean_email)
 
-    if ws:
-        if ws.password_hash:
-            if not body.password or not _verify_password(ws.password_hash, body.password):
-                raise HTTPException(status_code=401, detail="Invalid email or password.")
-        else:
-            acc_res = await db.execute(select(Account).where(Account.email == clean_email))
-            acc = acc_res.scalar_one_or_none()
-            if acc and acc.password_hash:
-                if not body.password or not _verify_password(acc.password_hash, body.password):
-                    raise HTTPException(status_code=401, detail="Invalid email or password.")
-            elif not settings.DEBUG and not body.password:
-                raise HTTPException(status_code=401, detail="Password is required.")
-    else:
+    if ws or existing_account:
+        _check_password(
+            (ws.password_hash if ws else None)
+            or (existing_account.password_hash if existing_account else None),
+            body.password,
+        )
+    if not ws:
         # Auto-provision new Free tier workspace and account
         if not settings.DEBUG and not body.password:
             raise HTTPException(status_code=401, detail="Password is required.")
@@ -382,7 +423,8 @@ async def login(body: LoginRequest, db: AsyncSession = Depends(get_db)) -> dict[
         account, session_token = await _ensure_account_and_link(
             db, clean_email, ws, password_hash=pw_hash
         )
-        account.tier = "free"
+        if not existing_account:
+            account.tier = "free"
         await db.commit()
         await db.refresh(ws)
         await db.refresh(account)
@@ -432,6 +474,8 @@ async def get_me(
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     """Retrieve current account details and affiliated workspaces."""
+    own_ws = await _workspace_for_email(db, account.email)
+    has_password = bool(account.password_hash or (own_ws and own_ws.password_hash))
     result = await db.execute(
         select(Workspace, AccountWorkspace.role)
         .join(AccountWorkspace, AccountWorkspace.workspace_id == Workspace.id)
@@ -456,6 +500,7 @@ async def get_me(
             "avatar_url": account.avatar_url,
             "tier": account.tier,
             "provider": account.provider,
+            "has_password": has_password,
             "created_at": account.created_at.isoformat() if account.created_at else None,
         },
         "workspaces": workspaces,
@@ -540,8 +585,7 @@ async def github_oauth_callback(
     clean_email = email.strip().lower()
 
     # Find or create Workspace
-    ws_res = await db.execute(select(Workspace).where(Workspace.admin_email == clean_email))
-    ws = ws_res.scalar_one_or_none()
+    ws = await _workspace_for_email(db, clean_email)
     new_raw, new_hash = generate_api_key("ws")
 
     if not ws:
@@ -595,8 +639,7 @@ async def change_password(
     """Change workspace password. Requires the current password."""
     _validate_password(body.new_password)
 
-    result = await db.execute(select(Workspace).where(Workspace.admin_email == body.email))
-    ws = result.scalar_one_or_none()
+    ws = await _workspace_for_email(db, body.email)
 
     if not ws or not ws.password_hash:
         raise HTTPException(
@@ -614,11 +657,37 @@ async def change_password(
     ws.password_hash = new_hash
 
     # Also update account if present
-    account_res = await db.execute(select(Account).where(Account.email == body.email))
-    account = account_res.scalar_one_or_none()
+    account = await _account_for_email(db, body.email)
     if account:
         account.password_hash = new_hash
 
     await db.commit()
 
     return {"message": "Password changed successfully."}
+
+
+@router.post("/set-password")
+async def set_password(
+    body: SetPasswordRequest,
+    account: Account = Depends(get_current_account),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Give a signed-in owner without a password their first one.
+
+    Changing an existing password needs the old one: see /change-password.
+    """
+    _validate_password(body.new_password)
+    ws = await _workspace_for_email(db, account.email)
+    if account.password_hash or (ws and ws.password_hash):
+        raise HTTPException(status_code=409, detail="This account already has a password.")
+    if not ws:
+        raise HTTPException(status_code=404, detail="Workspace not found")
+
+    new_hash = _hash_password(body.new_password)
+    account.password_hash = new_hash
+    ws.password_hash = new_hash
+    # Anyone could have signed in before the password existed, so replace the key
+    new_raw, ws.api_key_hash = generate_api_key("ws")
+    await db.commit()
+
+    return {"message": "Password set.", "api_key": new_raw}

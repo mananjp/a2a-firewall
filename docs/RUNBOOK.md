@@ -282,6 +282,20 @@ UPDATE ip_allowlist_entries SET is_enabled = false
 WHERE workspace_id = '<workspace id>' AND scope IN ('all', 'dashboard');
 ```
 
+### "This workspace has no password yet", or a forgotten password
+
+A workspace without a password cannot be opened by email. If a browser is still
+signed in, the dashboard shows a form to set one. Otherwise sign in with the
+workspace key, or set a password on the server:
+
+```bash
+cd backend
+PYTHONPATH=src python scripts/reset_password.py owner@example.com
+```
+
+A session lasts 7 days, even after a password change. To sign everyone out at
+once, set `JWT_SECRET_KEY` to a new random value and restart the backend.
+
 ### "Tests pass individually but fail when run together"
 
 In-memory rate limiter state leaks between tests. Call `a2a_firewall.core.rate_limit.configure(workspace_max_per_min=10000, agent_max_per_min=10000)` in test setup, or run pytest with `-p no:cacheprovider` to avoid module cache issues.

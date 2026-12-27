@@ -11,7 +11,6 @@ import type {
   TraceEvent,
   Violation,
   Workspace,
-  WorkspaceRegisterResponse,
   TelemetryEvent,
   TelemetrySummary,
   DelegationChainEntry,
@@ -170,26 +169,40 @@ export class ApiError extends Error {
   }
 }
 
+function storeLogin(res: LoginResponse): LoginResponse {
+  if (res.api_key) setApiKey(res.api_key);
+  if (res.session_token) setSessionToken(res.session_token);
+  if (res.account) setAccountInfo(res.account);
+  return res;
+}
+
 export const auth = {
-  login: async (email: string, password?: string) => {
-    const res = await request<LoginResponse>("/v1/auth/login", {
+  login: async (email: string, password?: string) =>
+    storeLogin(
+      await request<LoginResponse>("/v1/auth/login", {
+        method: "POST",
+        body: JSON.stringify({ email, password }),
+      })
+    ),
+  register: async (body: { workspace_name: string; email: string; password: string }) =>
+    storeLogin(
+      await request<LoginResponse>("/v1/auth/register", {
+        method: "POST",
+        body: JSON.stringify(body),
+      })
+    ),
+  /** First password for an account that has none. The workspace key is replaced. */
+  setPassword: async (new_password: string) => {
+    const res = await request<{ message: string; api_key: string }>("/v1/auth/set-password", {
       method: "POST",
-      body: JSON.stringify({ email, password }),
+      body: JSON.stringify({ new_password }),
     });
-    if (res.api_key) setApiKey(res.api_key);
-    if (res.session_token) setSessionToken(res.session_token);
-    if (res.account) setAccountInfo(res.account);
-    return res;
+    setApiKey(res.api_key);
   },
   me: () => request<{ account: any; workspaces: any[] }>("/v1/auth/me"),
 };
 
 export const workspaces = {
-  register: (body: { name: string; admin_email: string }) =>
-    request<WorkspaceRegisterResponse>("/v1/workspaces/register", {
-      method: "POST",
-      body: JSON.stringify(body),
-    }),
   me: () => request<Workspace>("/v1/workspaces/me"),
   update: (body: {
     fail_mode?: "open" | "closed";
