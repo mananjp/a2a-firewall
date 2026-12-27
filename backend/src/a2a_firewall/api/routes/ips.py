@@ -15,6 +15,7 @@ from a2a_firewall.api.routes.workspaces import record_settings_change, workspace
 from a2a_firewall.core.audit_logger import add_audit_entry
 from a2a_firewall.db.database import get_db
 from a2a_firewall.db.models import Agent, Workspace
+from a2a_firewall.detection.indicators import signature_hits, workspace_indicators
 from a2a_firewall.detection.ips_signatures import get_engine, get_violation_counter
 
 router = APIRouter()
@@ -23,10 +24,12 @@ router = APIRouter()
 @router.get("/signatures")
 async def list_signatures(
     ws: Workspace = Depends(get_current_workspace),
+    db: AsyncSession = Depends(get_db),
 ) -> list[dict[str, Any]]:
-    """Return the loaded IPS signature database with hit counts."""
-    engine = get_engine()
-    return engine.get_stats()
+    """The built-in signatures and this workspace's own, with how often each was found."""
+    hits = await signature_hits(db, ws.id)
+    own = [indicator.as_signature() for indicator in await workspace_indicators(db, ws.id)]
+    return [{**sig, "hit_count": hits.get(sig["id"], 0)} for sig in get_engine().as_dicts() + own]
 
 
 @router.get("/mode")

@@ -31,12 +31,10 @@ def _uses_test_database() -> bool:
     return (in_use.host, in_use.port, in_use.database) == (test.host, test.port, test.database)
 
 
-pytestmark = [
-    *NEEDS_SERVER,
-    pytest.mark.skipif(
-        not _uses_test_database(), reason="TEST_DATABASE_URL is not set to the database in use"
-    ),
-]
+USES_TEST_DATABASE = pytest.mark.skipif(
+    not _uses_test_database(), reason="TEST_DATABASE_URL is not set to the database in use"
+)
+pytestmark = [*NEEDS_SERVER, USES_TEST_DATABASE]
 
 
 def in_database(work: Callable[[], Awaitable[Any]]) -> Any:

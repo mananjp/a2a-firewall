@@ -270,11 +270,12 @@ def test_secrets_and_personal_data_never_reach_the_log(team: Team) -> None:
     ).raise_for_status()
     feed = {
         "name": "feed",
-        "taxii_url": f"https://u:{secret}@taxii.example.com/discovery",
-        "api_root": f"https://u:{secret}@taxii.example.com/root",
+        "taxii_url": f"https://taxii.example.com/{secret}",
+        "api_root": f"https://taxii.example.com/{secret}/root",
         "collection_id": "c",
         "auth_type": "basic",
         "auth_credentials": secret,
+        "enabled": False,
     }
     r = http.post("/v1/taxii/feeds", headers=me, json=feed)
     r.raise_for_status()

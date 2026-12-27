@@ -6,25 +6,29 @@ Provides:
 3. STIX export helpers (convert workspace violations to STIX bundles)
 4. Manual indicator ingestion
 
+Indicators from feeds or added here only apply to the messages of their own workspace.
+
 All TAXII endpoints return ``application/taxii+json;version=2.1``.
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import uuid
-from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
-from sqlalchemy import desc, select
+from fastapi.routing import APIRoute
+from pydantic import BaseModel, Field
+from sqlalchemy import delete, desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from a2a_firewall.api.deps import get_current_workspace
 from a2a_firewall.core.audit_logger import add_audit_entry, changes
+from a2a_firewall.core.byok_crypto import encrypt_api_key
 from a2a_firewall.core.stix_converter import (
     a2a_firewall_identity,
     create_bundle,
@@ -44,22 +48,36 @@ from a2a_firewall.core.taxii_server import (
     taxii_discovery,
 )
 from a2a_firewall.core.threat_intel_consumer import (
-    ThreatFeedConfig,
-    apply_stix_indicators_to_ips,
-    poll_and_apply_feed,
+    MIN_POLL_MINUTES,
+    FeedError,
+    feeds_changed,
+    objects_url,
+    poll_feed,
 )
 from a2a_firewall.db.database import get_db
 from a2a_firewall.db.models import (
     SOCAlert,
+    STIXObject,
     ThreatFeed,
     Violation,
     Workspace,
+)
+from a2a_firewall.detection.indicators import (
+    API_SOURCE,
+    feed_source,
+    forget,
+    stored_indicators,
+    usable,
+    workspace_indicators,
 )
 from a2a_firewall.detection.ips_signatures import get_engine
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
+
+MAX_FEEDS = 10
+MAX_POLL_MINUTES = 7 * 24 * 60
 
 
 def _taxii_response(data: Any, status_code: int = 200) -> JSONResponse:
@@ -79,10 +97,13 @@ def _taxii_response(data: Any, status_code: int = 200) -> JSONResponse:
 @router.get("/discovery")
 async def discovery(request: Request) -> JSONResponse:
     """TAXII 2.1 Discovery — advertise the server and its API roots."""
-    base = str(request.base_url).rstrip("/")
-    return _taxii_response(taxii_discovery(base))
+    base = request.base_url
+    if request.headers.get("x-forwarded-proto") == "https":
+        base = base.replace(scheme="https")
+    return _taxii_response(taxii_discovery(str(base).rstrip("/")))
 
 
+@router.get("/")
 @router.get("/api-root")
 async def api_root() -> JSONResponse:
     """TAXII 2.1 API Root information."""
@@ -114,25 +135,35 @@ async def collection_detail(
 
 @router.get("/collections/{collection_id}/objects")
 async def collection_objects(
+    request: Request,
     collection_id: str,
     added_after: str | None = Query(None, description="ISO-8601 timestamp filter"),
     type: str | None = Query(None, alias="match[type]", description="Filter by STIX type"),
     limit: int = Query(100, ge=1, le=1000),
     offset: int = Query(0, ge=0),
+    next: int = Query(0, ge=0, description="The value of 'next' from the previous answer"),
     ws: Workspace = Depends(get_current_workspace),
     db: AsyncSession = Depends(get_db),
 ) -> JSONResponse:
-    """TAXII 2.1 Objects — list STIX objects in a collection."""
-    result = await list_objects(
+    """TAXII 2.1 Objects — list STIX objects in a collection.
+
+    TAXII clients get the oldest first, so that they can go on from the last one.
+    """
+    page, added = await list_objects(
         ws.id,
         collection_id,
         db,
         added_after=added_after,
         stix_type=type,
         limit=limit,
-        offset=offset,
+        offset=next or offset,
+        newest_first="taxii" not in request.headers.get("accept", ""),
     )
-    return _taxii_response(result)
+    response = _taxii_response(page)
+    if added:
+        response.headers["X-TAXII-Date-Added-First"] = min(added)
+        response.headers["X-TAXII-Date-Added-Last"] = max(added)
+    return response
 
 
 class STIXObjectsPayload(BaseModel):
@@ -147,8 +178,11 @@ async def add_collection_objects(
     db: AsyncSession = Depends(get_db),
 ) -> JSONResponse:
     """TAXII 2.1 Add Objects — add STIX objects to a collection."""
+    collection = await get_collection(ws.id, collection_id, db)
+    if collection and not collection["can_write"]:
+        raise HTTPException(403, "Objects can only be added to the collection 'threat-intel'")
     result = await add_objects(
-        ws.id, collection_id, body.objects, db, source="taxii-api", commit=False
+        ws.id, collection_id, body.objects, db, source=API_SOURCE, commit=False
     )
     if result.get("success_count"):
         add_audit_entry(
@@ -161,11 +195,9 @@ async def add_collection_objects(
         )
     await db.commit()
 
-    # Also apply indicators to the IPS engine for immediate effect
-    indicators = [o for o in body.objects if o.get("type") == "indicator"]
-    if indicators:
-        sigs = apply_stix_indicators_to_ips(indicators, source="taxii-api-ingest")
-        result["ips_signatures_created"] = len(sigs)
+    forget(ws.id)
+    # The others cannot be checked against a message, see detection/indicators
+    result["ips_signatures_created"] = len(await asyncio.to_thread(usable, body.objects))
 
     status_code = 202 if result["status"] != "error" else 422
     return _taxii_response(result, status_code)
@@ -196,6 +228,18 @@ async def collection_manifest(
     """TAXII 2.1 Manifest — lightweight listing of objects in a collection."""
     result = await get_manifest(ws.id, collection_id, db, limit=limit, offset=offset)
     return _taxii_response(result)
+
+
+# TAXII clients end every address with a slash. Without these they would be redirected,
+# and many leave out their credentials then.
+for _route in list(router.routes):
+    if isinstance(_route, APIRoute) and _route.path.startswith(("/discovery", "/collections")):
+        router.add_api_route(
+            f"{_route.path}/",
+            _route.endpoint,
+            methods=sorted(_route.methods or ()),
+            include_in_schema=False,
+        )
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -244,15 +288,12 @@ async def export_violations_as_stix(
 @router.get("/export/ips-signatures")
 async def export_ips_signatures_as_stix(
     ws: Workspace = Depends(get_current_workspace),
+    db: AsyncSession = Depends(get_db),
 ) -> JSONResponse:
-    """Export the full IPS signature database as STIX 2.1 Indicators."""
-    engine = get_engine()
-    sigs = engine.get_stats()
-
+    """Export the built-in signatures and this workspace's own as STIX 2.1 Indicators."""
     stix_objects = [a2a_firewall_identity()]
-    for sig in sigs:
-        stix_objects.append(ips_signature_to_indicator(sig))
-
+    stix_objects += [ips_signature_to_indicator(sig) for sig in get_engine().as_dicts()]
+    stix_objects += [stix for stix, _ in await stored_indicators(db, ws.id)]
     bundle = create_bundle(stix_objects)
     return _taxii_response(bundle)
 
@@ -297,14 +338,17 @@ async def export_soc_alerts_as_stix(
 # ═══════════════════════════════════════════════════════════════════════════
 
 
+AuthType = Literal["none", "basic", "bearer"]
+
+
 class FeedCreate(BaseModel):
-    name: str
+    name: str = Field(min_length=1)
     taxii_url: str
-    api_root: str
-    collection_id: str
-    auth_type: str = "none"
+    api_root: str = ""
+    collection_id: str = Field(min_length=1)
+    auth_type: AuthType = "none"
     auth_credentials: str = ""
-    poll_interval_minutes: int = 60
+    poll_interval_minutes: int = Field(60, ge=MIN_POLL_MINUTES, le=MAX_POLL_MINUTES)
     enabled: bool = True
 
 
@@ -324,7 +368,14 @@ async def create_feed(
     ws: Workspace = Depends(get_current_workspace),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    """Register an external TAXII feed for threat intelligence consumption."""
+    """Register an external TAXII feed. It is fetched right away, and then regularly."""
+    try:
+        objects_url(body.taxii_url, body.api_root, body.collection_id)
+    except FeedError as exc:
+        raise HTTPException(400, str(exc)) from None
+    existing = select(func.count(ThreatFeed.id)).where(ThreatFeed.workspace_id == ws.id)
+    if (await db.scalar(existing) or 0) >= MAX_FEEDS:
+        raise HTTPException(400, f"A workspace can have up to {MAX_FEEDS} threat feeds")
     feed = ThreatFeed(
         workspace_id=ws.id,
         name=body.name,
@@ -332,7 +383,7 @@ async def create_feed(
         api_root=body.api_root,
         collection_id=body.collection_id,
         auth_type=body.auth_type,
-        auth_credentials=body.auth_credentials,
+        auth_credentials=encrypt_api_key(body.auth_credentials),
         poll_interval_minutes=body.poll_interval_minutes,
         enabled=body.enabled,
     )
@@ -349,6 +400,7 @@ async def create_feed(
     )
     await db.commit()
     await db.refresh(feed)
+    feeds_changed(ws.id)
 
     return {
         "id": str(feed.id),
@@ -390,72 +442,44 @@ async def list_feeds(
     ]
 
 
+async def _find_feed(feed_id: uuid.UUID, ws: Workspace, db: AsyncSession) -> ThreatFeed:
+    feed = await db.scalar(
+        select(ThreatFeed).where(ThreatFeed.id == feed_id, ThreatFeed.workspace_id == ws.id)
+    )
+    if not feed:
+        raise HTTPException(404, "Feed not found")
+    return feed
+
+
 @router.post("/feeds/{feed_id}/poll")
-async def poll_feed(
-    feed_id: str,
+async def poll_feed_now(
+    feed_id: uuid.UUID,
     ws: Workspace = Depends(get_current_workspace),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     """Manually trigger a poll of an external TAXII feed."""
-    result = await db.execute(
-        select(ThreatFeed).where(
-            ThreatFeed.id == uuid.UUID(feed_id),
-            ThreatFeed.workspace_id == ws.id,
-        )
-    )
-    feed_row = result.scalar_one_or_none()
-    if not feed_row:
-        raise HTTPException(404, "Feed not found")
-
-    config = ThreatFeedConfig(
-        id=str(feed_row.id),
-        name=feed_row.name,
-        taxii_url=feed_row.taxii_url,
-        api_root=feed_row.api_root,
-        collection_id=feed_row.collection_id,
-        auth_type=feed_row.auth_type,
-        auth_credentials=feed_row.auth_credentials or "",
-        poll_interval_minutes=feed_row.poll_interval_minutes or 60,
-        added_after=str(feed_row.last_polled_at) if feed_row.last_polled_at else "",
-    )
-
-    poll_result = await poll_and_apply_feed(config)
-
-    # Update feed status
-    feed_row.last_polled_at = datetime.now(UTC)
-    feed_row.last_poll_status = "success" if poll_result["objects_received"] > 0 else "empty"
-    feed_row.objects_received = (feed_row.objects_received or 0) + poll_result["objects_received"]
-    add_audit_entry(
-        db,
-        ws,
-        "threat_feed.polled",
-        "threat_feed",
-        feed_row.id,
-        f"Fetched {poll_result['objects_received']} objects from threat feed '{feed_row.name}'",
-        {"signatures_created": poll_result["signatures_created"]},
-    )
-    await db.commit()
-
-    return poll_result
+    feed = await _find_feed(feed_id, ws, db)
+    try:
+        return await poll_feed(db, ws, feed)
+    except FeedError as exc:
+        raise HTTPException(502, str(exc)) from None
+    finally:
+        feeds_changed(ws.id)
 
 
 @router.delete("/feeds/{feed_id}")
 async def delete_feed(
-    feed_id: str,
+    feed_id: uuid.UUID,
     ws: Workspace = Depends(get_current_workspace),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, str]:
-    """Remove an external TAXII feed configuration."""
-    result = await db.execute(
-        select(ThreatFeed).where(
-            ThreatFeed.id == uuid.UUID(feed_id),
-            ThreatFeed.workspace_id == ws.id,
+    """Remove an external TAXII feed, and the indicators that came from it."""
+    feed = await _find_feed(feed_id, ws, db)
+    await db.execute(
+        delete(STIXObject).where(
+            STIXObject.workspace_id == ws.id, STIXObject.source == feed_source(feed.id)
         )
     )
-    feed = result.scalar_one_or_none()
-    if not feed:
-        raise HTTPException(404, "Feed not found")
-
     add_audit_entry(
         db,
         ws,
@@ -466,35 +490,27 @@ async def delete_feed(
     )
     await db.delete(feed)
     await db.commit()
-    return {"status": "deleted", "id": feed_id}
+    feeds_changed(ws.id)
+    return {"status": "deleted", "id": str(feed_id)}
 
 
 class FeedUpdate(BaseModel):
     name: str | None = None
     enabled: bool | None = None
-    poll_interval_minutes: int | None = None
-    auth_type: str | None = None
+    poll_interval_minutes: int | None = Field(None, ge=MIN_POLL_MINUTES, le=MAX_POLL_MINUTES)
+    auth_type: AuthType | None = None
     auth_credentials: str | None = None
 
 
 @router.patch("/feeds/{feed_id}")
 async def update_feed(
-    feed_id: str,
+    feed_id: uuid.UUID,
     body: FeedUpdate,
     ws: Workspace = Depends(get_current_workspace),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     """Update an external TAXII feed configuration."""
-    result = await db.execute(
-        select(ThreatFeed).where(
-            ThreatFeed.id == uuid.UUID(feed_id),
-            ThreatFeed.workspace_id == ws.id,
-        )
-    )
-    feed = result.scalar_one_or_none()
-    if not feed:
-        raise HTTPException(404, "Feed not found")
-
+    feed = await _find_feed(feed_id, ws, db)
     before = _recorded_feed(feed)
     if body.name is not None:
         feed.name = body.name
@@ -505,7 +521,7 @@ async def update_feed(
     if body.auth_type is not None:
         feed.auth_type = body.auth_type
     if body.auth_credentials is not None:
-        feed.auth_credentials = body.auth_credentials
+        feed.auth_credentials = encrypt_api_key(body.auth_credentials)
 
     diff = changes(before, _recorded_feed(feed))
     if body.auth_credentials is not None:
@@ -522,6 +538,7 @@ async def update_feed(
         )
     await db.commit()
     await db.refresh(feed)
+    feeds_changed(ws.id)
 
     return {
         "id": str(feed.id),
@@ -544,14 +561,10 @@ async def taxii_status(
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     """STIX/TAXII integration status and statistics."""
-    from a2a_firewall.db.models import STIXObject
-
     # Collection counts
     colls = await list_collections(ws.id, db)
 
     # Total STIX objects
-    from sqlalchemy import func
-
     obj_count_result = await db.execute(
         select(func.count(STIXObject.id)).where(STIXObject.workspace_id == ws.id)
     )
@@ -562,9 +575,8 @@ async def taxii_status(
     feeds = feed_result.scalars().all()
 
     # IPS signature stats
-    engine = get_engine()
-    total_sigs = len(engine.signatures)
-    external_sigs = sum(1 for s in engine.signatures if s.id.startswith("EXT-"))
+    builtin_sigs = len(get_engine().signatures)
+    external_sigs = len(await workspace_indicators(db, ws.id))
 
     return {
         "taxii_version": "2.1",
@@ -577,8 +589,8 @@ async def taxii_status(
             "last_poll_status": {f.name: f.last_poll_status for f in feeds if f.last_poll_status},
         },
         "ips_integration": {
-            "total_signatures": total_sigs,
+            "total_signatures": builtin_sigs + external_sigs,
             "external_signatures": external_sigs,
-            "builtin_signatures": total_sigs - external_sigs,
+            "builtin_signatures": builtin_sigs,
         },
     }

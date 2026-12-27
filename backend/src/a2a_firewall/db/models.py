@@ -228,7 +228,14 @@ class ReviewItem(Base):
 
 class TraceEvent(Base):
     __tablename__ = "trace_events"
-    __table_args__ = (Index("ix_trace_events_task_id", "task_id"),)
+    __table_args__ = (
+        Index("ix_trace_events_task_id", "task_id"),
+        Index(
+            "ix_trace_events_signatures",
+            "workspace_id",
+            postgresql_where=text("event_name = 'firewall.ips_signatures'"),
+        ),
+    )
     id: Mapped[uuid.UUID] = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)  # type: ignore[assignment]
     workspace_id: Mapped[uuid.UUID] = Column(  # type: ignore[assignment]
         UUID(as_uuid=True), ForeignKey("workspaces.id"), nullable=False
@@ -1101,6 +1108,7 @@ class STIXObject(Base):
     """Persisted STIX 2.1 object within a TAXII collection."""
 
     __tablename__ = "stix_objects"
+    __table_args__ = (Index("ix_stix_objects_workspace_source", "workspace_id", "source"),)
     id: Mapped[uuid.UUID] = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)  # type: ignore[assignment]
     workspace_id: Mapped[uuid.UUID] = Column(  # type: ignore[assignment]
         UUID(as_uuid=True), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False
@@ -1115,7 +1123,7 @@ class STIXObject(Base):
     stix_type: Mapped[str] = Column(String, nullable=False, index=True)  # type: ignore[assignment]  # e.g. "indicator"
     spec_version: Mapped[str] = Column(String, default="2.1", nullable=False)  # type: ignore[assignment]
     stix_data: Mapped[Any] = Column(JSONB, nullable=False)  # type: ignore[assignment]  # Full STIX JSON object
-    source: Mapped[str] = Column(String, default="internal", nullable=False)  # type: ignore[assignment]  # internal | taxii-api | external-feed
+    source: Mapped[str] = Column(String, default="internal", nullable=False)  # type: ignore[assignment]  # firewall-inspection | taxii-api | feed:<id>
     created_at: Mapped[datetime | None] = Column(  # type: ignore[assignment]
         DateTime(timezone=True), default=datetime.utcnow, index=True
     )
@@ -1138,7 +1146,8 @@ class ThreatFeed(Base):
     poll_interval_minutes: Mapped[int] = Column(Integer, default=60, nullable=False)  # type: ignore[assignment]
     enabled: Mapped[bool] = Column(Boolean, default=True, nullable=False)  # type: ignore[assignment]
     last_polled_at: Mapped[datetime | None] = Column(DateTime(timezone=True), nullable=True)  # type: ignore[assignment]
-    last_poll_status: Mapped[str | None] = Column(String, nullable=True)  # type: ignore[assignment]  # success | error | empty
+    last_poll_status: Mapped[str | None] = Column(String, nullable=True)  # type: ignore[assignment]  # success | empty | partial | error: ...
+    added_after: Mapped[str | None] = Column(String, nullable=True)  # type: ignore[assignment]  # where to go on, in the feed's own time
     objects_received: Mapped[int | None] = Column(Integer, default=0)  # type: ignore[assignment]
     created_at: Mapped[datetime | None] = Column(  # type: ignore[assignment]
         DateTime(timezone=True), default=datetime.utcnow

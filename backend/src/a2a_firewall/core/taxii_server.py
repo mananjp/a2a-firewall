@@ -1,20 +1,20 @@
 """TAXII 2.1 server implementation for A2A Firewall.
 
-Implements the OASIS TAXII 2.1 specification endpoints:
-  - Discovery      (GET /taxii2/)
-  - API Root       (GET /taxii2/a2a/)
-  - Collections    (GET /taxii2/a2a/collections/)
-  - Collection     (GET /taxii2/a2a/collections/{id}/)
-  - Objects        (GET /taxii2/a2a/collections/{id}/objects/)
-  - Add Objects    (POST /taxii2/a2a/collections/{id}/objects/)
-  - Manifest       (GET /taxii2/a2a/collections/{id}/manifest/)
-  - Object by ID   (GET /taxii2/a2a/collections/{id}/objects/{object_id}/)
+Implements the OASIS TAXII 2.1 specification endpoints, all below ``/v1/taxii``:
+  - Discovery      (GET /discovery)
+  - API Root       (GET /)
+  - Collections    (GET /collections/)
+  - Collection     (GET /collections/{id}/)
+  - Objects        (GET /collections/{id}/objects/)
+  - Add Objects    (POST /collections/{id}/objects/)
+  - Manifest       (GET /collections/{id}/manifest/)
+  - Object by ID   (GET /collections/{id}/objects/{object_id}/)
 
 Each workspace gets its own set of collections:
   - ``violations``    — STIX bundles from firewall violations
-  - ``soc-alerts``    — STIX reports from SOC alerts
-  - ``ips-signatures``— STIX indicators from IPS signature DB
   - ``threat-intel``  — Externally-consumed indicators applied to detection
+
+SOC alerts and the built-in signatures are available as bundles, see the export routes.
 
 Content-Type: ``application/taxii+json;version=2.1``
 """
@@ -22,6 +22,7 @@ Content-Type: ``application/taxii+json;version=2.1``
 from __future__ import annotations
 
 import contextlib
+import json
 import logging
 import uuid
 from datetime import UTC, datetime
@@ -54,22 +55,6 @@ DEFAULT_COLLECTIONS: list[dict[str, Any]] = [
         "media_types": [TAXII_CONTENT_TYPE],
     },
     {
-        "id": "soc-alerts",
-        "title": "SOC Alerts",
-        "description": "STIX reports wrapping SOC alert triage objects",
-        "can_read": True,
-        "can_write": False,
-        "media_types": [TAXII_CONTENT_TYPE],
-    },
-    {
-        "id": "ips-signatures",
-        "title": "IPS Signatures",
-        "description": "STIX indicators derived from the built-in IPS signature database",
-        "can_read": True,
-        "can_write": False,
-        "media_types": [TAXII_CONTENT_TYPE],
-    },
-    {
         "id": "threat-intel",
         "title": "External Threat Intelligence",
         "description": "Indicators consumed from external TAXII feeds, applied to detection",
@@ -95,8 +80,8 @@ def taxii_discovery(base_url: str) -> dict[str, Any]:
             "IPS signatures, and external threat feeds."
         ),
         "contact": "security@a2afirewall.dev",
-        "default": f"{base_url}/taxii2/a2a/",
-        "api_roots": [f"{base_url}/taxii2/a2a/"],
+        "default": f"{base_url}/v1/taxii/",
+        "api_roots": [f"{base_url}/v1/taxii/"],
     }
 
 
@@ -320,11 +305,12 @@ async def list_objects(
     stix_type: str | None = None,
     limit: int = 100,
     offset: int = 0,
-) -> dict[str, Any]:
-    """List STIX objects in a collection (TAXII GET objects)."""
+    newest_first: bool = True,
+) -> tuple[dict[str, Any], list[str]]:
+    """List STIX objects in a collection (TAXII GET objects), and when each was added."""
     coll_id = await _resolve_collection_id(workspace_id, collection_id, db)
     if coll_id is None:
-        return {"objects": [], "more": False}
+        return {"objects": [], "more": False}, []
 
     query = select(STIXObject).where(
         STIXObject.collection_id == coll_id,
@@ -345,16 +331,23 @@ async def list_objects(
     count_q = select(func.count()).select_from(query.subquery())
     total = (await db.execute(count_q)).scalar() or 0
 
-    query = query.order_by(desc(STIXObject.created_at)).offset(offset).limit(limit)
+    by_date = desc(STIXObject.created_at) if newest_first else STIXObject.created_at
+    query = query.order_by(by_date, STIXObject.id).offset(offset).limit(limit)
     result = await db.execute(query)
     rows = result.scalars().all()
 
-    objects = [row.stix_data for row in rows]
-
-    return {
-        "objects": objects,
+    page: dict[str, Any] = {
+        "objects": [row.stix_data for row in rows],
         "more": (offset + limit) < total,
     }
+    if page["more"]:
+        page["next"] = str(offset + limit)
+    added = [
+        row.created_at.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        for row in rows
+        if row.created_at
+    ]
+    return page, added
 
 
 async def add_objects(
@@ -375,11 +368,14 @@ async def add_objects(
     failures: list[dict[str, Any]] = []
 
     for obj in stix_objects:
-        stix_id = obj.get("id", "")
-        stix_type = obj.get("type", "")
+        stix_id = obj.get("id")
+        stix_type = obj.get("type")
 
-        if not stix_id or not stix_type:
+        if not (stix_id and isinstance(stix_id, str) and stix_type and isinstance(stix_type, str)):
             failures.append({"id": stix_id, "message": "Missing id or type"})
+            continue
+        if "\\u0000" in json.dumps(obj):
+            failures.append({"id": stix_id, "message": "Contains a character that cannot be kept"})
             continue
 
         try:
@@ -390,7 +386,7 @@ async def add_objects(
                 stix_type=stix_type,
                 stix_data=obj,
                 source=source,
-                spec_version=obj.get("spec_version", "2.1"),
+                spec_version=str(obj.get("spec_version", "2.1")),
             )
             db.add(row)
             successes.append(stix_id)
@@ -427,11 +423,14 @@ async def get_object_by_id(
         return None
 
     result = await db.execute(
-        select(STIXObject).where(
+        select(STIXObject)
+        .where(
             STIXObject.collection_id == coll_id,
             STIXObject.workspace_id == workspace_id,
             STIXObject.stix_id == object_id,
         )
+        .order_by(desc(STIXObject.created_at))
+        .limit(1)
     )
     row = result.scalar_one_or_none()
     return row.stix_data if row else None

@@ -17,7 +17,7 @@ import re
 import threading
 import time
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 from a2a_firewall.core.config import settings
@@ -42,9 +42,6 @@ class IPSSignature:
     description: str = ""
     enabled: bool = True
     mitre_technique: str = ""  # e.g. "T1059.001"
-
-    # Runtime stats
-    hit_count: int = field(default=0, repr=False)
 
     def matches(self, text: str) -> bool:
         """Test whether the signature pattern matches the given text."""
@@ -192,25 +189,10 @@ BUILTIN_SIGNATURES: list[IPSSignature] = [
 
 
 class SignatureEngine:
-    """IPS signature matching engine with hit-count tracking."""
+    """Looks for the built-in signatures. Those of a workspace are in ``indicators``."""
 
     def __init__(self) -> None:
-        self._signatures: list[IPSSignature] = list(BUILTIN_SIGNATURES)
-        self._lock = threading.Lock()
-
-    @property
-    def signatures(self) -> list[IPSSignature]:
-        with self._lock:
-            return list(self._signatures)
-
-    def add_signature(self, sig: IPSSignature) -> None:
-        with self._lock:
-            self._signatures.append(sig)
-
-    def load_signatures(self, sigs: list[IPSSignature]) -> None:
-        """Replace all signatures with a new set."""
-        with self._lock:
-            self._signatures = list(sigs)
+        self.signatures = BUILTIN_SIGNATURES
 
     def scan(self, text: str, ips_mode: str = "block") -> list[dict[str, Any]]:
         """Scan text against all enabled signatures.
@@ -226,54 +208,46 @@ class SignatureEngine:
             List of match dicts with signature info and effective action.
         """
         matches: list[dict[str, Any]] = []
+        for sig in self.signatures:
+            if not sig.enabled or not sig.matches(text):
+                continue
 
-        with self._lock:
-            for sig in self._signatures:
-                if not sig.enabled:
-                    continue
-                if sig.matches(text):
-                    sig.hit_count += 1
+            # Determine effective action based on IPS mode
+            if ips_mode == "monitor":
+                effective_action = "alert"
+            elif ips_mode == "block":
+                effective_action = "block" if sig.action != "alert" else "alert"
+            else:  # block_and_suspend
+                effective_action = sig.action
 
-                    # Determine effective action based on IPS mode
-                    if ips_mode == "monitor":
-                        effective_action = "alert"
-                    elif ips_mode == "block":
-                        effective_action = "block" if sig.action != "alert" else "alert"
-                    else:  # block_and_suspend
-                        effective_action = sig.action
-
-                    matches.append(
-                        {
-                            "signature_id": sig.id,
-                            "category": sig.category,
-                            "pattern": sig.pattern,
-                            "severity": sig.severity,
-                            "action": effective_action,
-                            "description": sig.description,
-                            "mitre_technique": sig.mitre_technique,
-                            "hit_count": sig.hit_count,
-                        }
-                    )
-
-        return matches
-
-    def get_stats(self) -> list[dict[str, Any]]:
-        """Return hit count statistics for all signatures."""
-        with self._lock:
-            return [
+            matches.append(
                 {
-                    "id": sig.id,
+                    "signature_id": sig.id,
                     "category": sig.category,
-                    "description": sig.description,
-                    "severity": sig.severity,
-                    "action": sig.action,
-                    "enabled": sig.enabled,
-                    "hit_count": sig.hit_count,
                     "pattern": sig.pattern,
+                    "severity": sig.severity,
+                    "action": effective_action,
+                    "description": sig.description,
                     "mitre_technique": sig.mitre_technique,
                 }
-                for sig in self._signatures
-            ]
+            )
+        return matches
+
+    def as_dicts(self) -> list[dict[str, Any]]:
+        """All signatures, for lists and exports."""
+        return [
+            {
+                "id": sig.id,
+                "category": sig.category,
+                "description": sig.description,
+                "severity": sig.severity,
+                "action": sig.action,
+                "enabled": sig.enabled,
+                "pattern": sig.pattern,
+                "mitre_technique": sig.mitre_technique,
+            }
+            for sig in self.signatures
+        ]
 
 
 # Module-level singleton

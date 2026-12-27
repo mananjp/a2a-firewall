@@ -36,6 +36,47 @@ import {
   Share2,
 } from "lucide-react";
 
+const EMPTY_FEED = {
+  name: "",
+  taxii_url: "",
+  api_root: "",
+  collection_id: "",
+  auth_type: "none",
+  auth_credentials: "",
+  poll_interval_minutes: 60,
+  enabled: true,
+};
+
+/** How the last fetch went, and why if it failed. */
+function FetchStatus({ feed }: { feed: ThreatFeed }) {
+  const status = feed.last_poll_status;
+  if (!status) return <Badge>Not fetched yet</Badge>;
+  const when = feed.last_polled_at && (
+    <div className="mt-1 text-[11px] text-ink-muted">
+      {new Date(feed.last_polled_at.replace(" ", "T")).toLocaleString()}
+    </div>
+  );
+  if (status.startsWith("error")) {
+    return (
+      <>
+        <Badge variant="warning">Failed</Badge>
+        <div className="mt-1 max-w-[240px] text-[11px] text-ink-secondary">
+          {status.replace(/^error:?\s*/, "")}
+        </div>
+        {when}
+      </>
+    );
+  }
+  return (
+    <>
+      <Badge variant={status === "empty" ? "default" : status === "partial" ? "info" : "success"}>
+        {status === "empty" ? "Nothing new" : status === "partial" ? "Loading the rest" : "Up to date"}
+      </Badge>
+      {when}
+    </>
+  );
+}
+
 export default function ThreatIntelPage() {
   const { toast } = useToast();
 
@@ -51,16 +92,7 @@ export default function ThreatIntelPage() {
   const [pollingFeedId, setPollingFeedId] = useState<string | null>(null);
   const [isAddFeedModalOpen, setIsAddFeedModalOpen] = useState(false);
   const [addingFeed, setAddingFeed] = useState(false);
-  const [newFeed, setNewFeed] = useState({
-    name: "",
-    taxii_url: "https://otx.alienvault.com/taxii",
-    api_root: "taxii2",
-    collection_id: "user_community",
-    auth_type: "none",
-    auth_credentials: "",
-    poll_interval_minutes: 60,
-    enabled: true,
-  });
+  const [newFeed, setNewFeed] = useState(EMPTY_FEED);
 
   // STIX Object Explorer state
   const [selectedCollectionId, setSelectedCollectionId] = useState<string>("");
@@ -133,19 +165,26 @@ export default function ThreatIntelPage() {
     try {
       const res = await threatIntelApi.pollFeed(feedId);
       toast({
-        title: "Threat feed polled successfully",
-        description: `Ingested ${res.objects_received} STIX objects, created ${res.signatures_created} active IPS rules.`,
+        title:
+          res.status === "partial"
+            ? "First part of the feed loaded"
+            : res.objects_received === 0
+              ? "Nothing new in this feed"
+              : "Threat feed fetched",
+        description:
+          `Received ${res.objects_received} objects. ${res.signatures_created} of them can be ` +
+          `checked against messages.${res.status === "partial" ? " The rest follows by itself." : ""}`,
         variant: "success",
       });
-      await loadOverview();
     } catch (err) {
       toast({
-        title: "Feed poll failed",
-        description: err instanceof Error ? err.message : "Network error contacting TAXII server",
+        title: "The threat feed could not be fetched",
+        description: err instanceof Error ? err.message : undefined,
         variant: "error",
       });
     } finally {
       setPollingFeedId(null);
+      await loadOverview();
     }
   }
 
@@ -156,20 +195,18 @@ export default function ThreatIntelPage() {
         title: `Feed ${feed.enabled ? "disabled" : "enabled"}`,
         variant: "info",
       });
-      setFeeds((prev) =>
-        prev.map((f) => (f.id === feed.id ? { ...f, enabled: !feed.enabled } : f))
-      );
+      await loadOverview();
     } catch (err) {
       toast({ title: "Failed to update feed status", variant: "error" });
     }
   }
 
   async function handleDeleteFeed(feedId: string) {
-    if (!confirm("Are you sure you want to remove this threat feed configuration?")) return;
+    if (!confirm("Remove this threat feed and the indicators that came from it?")) return;
     try {
       await threatIntelApi.deleteFeed(feedId);
       toast({ title: "Threat feed removed", variant: "success" });
-      setFeeds((prev) => prev.filter((f) => f.id !== feedId));
+      await loadOverview();
     } catch (err) {
       toast({ title: "Failed to delete threat feed", variant: "error" });
     }
@@ -184,21 +221,12 @@ export default function ThreatIntelPage() {
     setAddingFeed(true);
     try {
       const created = await threatIntelApi.createFeed(newFeed);
-      toast({ title: "Threat feed registered", description: `Feed ${created.name} is ready for sync.`, variant: "success" });
-      setFeeds((prev) => [created, ...prev]);
+      setFeeds((prev) => [...prev, created]);
       setIsAddFeedModalOpen(false);
-      setNewFeed({
-        name: "",
-        taxii_url: "https://otx.alienvault.com/taxii",
-        api_root: "taxii2",
-        collection_id: "user_community",
-        auth_type: "none",
-        auth_credentials: "",
-        poll_interval_minutes: 60,
-        enabled: true,
-      });
+      setNewFeed(EMPTY_FEED);
+      void handlePollFeed(created.id); // shows how it went
     } catch (err) {
-      toast({ title: "Failed to register feed", description: err instanceof Error ? err.message : "Error", variant: "error" });
+      toast({ title: "The feed was not added", description: err instanceof Error ? err.message : "Error", variant: "error" });
     } finally {
       setAddingFeed(false);
     }
@@ -266,7 +294,7 @@ export default function ThreatIntelPage() {
       <PageHeader
         eyebrow="Agent Security Fabric"
         title="Threat Intelligence & TAXII 2.1"
-        description="Bi-directional STIX 2.1 cyber threat mesh: ingest remote threat intelligence feeds into the real-time IPS engine and export standardized agent violations to enterprise SIEM/TIP platforms."
+        description="Look for the indicators of your threat feeds in agent messages, and share what the firewall finds with your SIEM as STIX 2.1."
         trailing={
           <Badge variant="info" className="gap-1 font-mono text-[10px]">
             <Radio size={12} className="text-accent animate-pulse" />
@@ -306,7 +334,7 @@ export default function ThreatIntelPage() {
               <p className="text-[24px] font-bold text-ink-primary mt-1">
                 {status?.total_stix_objects ?? 0}
               </p>
-              <p className="text-[11px] text-ink-muted mt-0.5">Persisted in mesh</p>
+              <p className="text-[11px] text-ink-muted mt-0.5">Stored in this workspace</p>
             </div>
             <div className="h-10 w-10 rounded-xl bg-accent/10 border border-accent/20 flex items-center justify-center text-accent">
               <Layers size={20} />
@@ -321,7 +349,7 @@ export default function ThreatIntelPage() {
               <p className="text-[24px] font-bold text-ink-primary mt-1">
                 {collections.length}
               </p>
-              <p className="text-[11px] text-ink-muted mt-0.5">Workspace channels</p>
+              <p className="text-[11px] text-ink-muted mt-0.5">Readable by your SIEM</p>
             </div>
             <div className="h-10 w-10 rounded-xl bg-allow/10 border border-allow/20 flex items-center justify-center text-allow">
               <Server size={20} />
@@ -336,7 +364,7 @@ export default function ThreatIntelPage() {
               <p className="text-[24px] font-bold text-ink-primary mt-1">
                 {feeds.filter((f) => f.enabled).length} / {feeds.length}
               </p>
-              <p className="text-[11px] text-ink-muted mt-0.5">Active remote pollers</p>
+              <p className="text-[11px] text-ink-muted mt-0.5">Switched on</p>
             </div>
             <div className="h-10 w-10 rounded-xl bg-warning/10 border border-warning/20 flex items-center justify-center text-warning">
               <Radio size={20} />
@@ -347,7 +375,7 @@ export default function ThreatIntelPage() {
         <Card className="material-soft border-hairline">
           <CardContent className="p-4 flex items-center justify-between">
             <div>
-              <p className="text-[11px] font-mono uppercase text-ink-muted">IPS External Signatures</p>
+              <p className="text-[11px] font-mono uppercase text-ink-muted">Your own signatures</p>
               <p className="text-[24px] font-bold text-ink-primary mt-1">
                 {status?.ips_integration.external_signatures ?? 0}
               </p>
@@ -421,7 +449,7 @@ export default function ThreatIntelPage() {
                   Configured Remote TAXII 2.1 Feeds
                 </CardTitle>
                 <p className="text-[12px] text-ink-muted mt-1">
-                  Automatically queries remote TAXII channels, translates STIX indicators into live IPS signatures, and drops suspicious agent task payloads.
+                  Fetched regularly. Messages of this workspace that contain one of the indicators are held for review or blocked.
                 </p>
               </div>
               <Button
@@ -438,13 +466,13 @@ export default function ThreatIntelPage() {
               {feeds.length === 0 ? (
                 <div className="py-12 text-center">
                   <Radio size={36} className="mx-auto text-ink-muted/40 mb-3" />
-                  <p className="text-[14px] font-medium text-ink-primary">No threat intelligence feeds registered</p>
+                  <p className="text-[14px] font-medium text-ink-primary">No threat feeds yet</p>
                   <p className="text-[12px] text-ink-muted max-w-sm mx-auto mt-1 mb-4">
-                    Connect an external TAXII 2.1 provider (AlienVault OTX, CISA AIS, MITRE, or internal TIP) to ingest live indicators into the firewall.
+                    Connect a TAXII 2.1 server, such as your threat intelligence platform, to look for its indicators in agent messages.
                   </p>
                   <Button size="sm" onClick={() => setIsAddFeedModalOpen(true)} className="gap-1.5">
                     <Plus size={14} />
-                    Add Your First Feed
+                    Add a feed
                   </Button>
                 </div>
               ) : (
@@ -474,7 +502,7 @@ export default function ThreatIntelPage() {
                             </div>
                           </td>
                           <td className="py-3 font-mono text-[11px] text-ink-muted">
-                            <div className="truncate max-w-[280px]" title={`${feed.taxii_url}/${feed.api_root}/collections/${feed.collection_id}`}>
+                            <div className="truncate max-w-[280px]" title={[feed.taxii_url, feed.api_root].filter(Boolean).join(" · ")}>
                               {feed.taxii_url}
                             </div>
                             <div className="text-[10px] text-accent">
@@ -488,17 +516,7 @@ export default function ThreatIntelPage() {
                             {feed.objects_received || 0}
                           </td>
                           <td className="py-3">
-                            <Badge
-                              variant={
-                                feed.last_poll_status === "success"
-                                  ? "success"
-                                  : feed.last_poll_status === "empty"
-                                  ? "default"
-                                  : "warning"
-                              }
-                            >
-                              {feed.last_poll_status || "never polled"}
-                            </Badge>
+                            <FetchStatus feed={feed} />
                           </td>
                           <td className="py-3 text-right">
                             <div className="flex items-center justify-end gap-1.5">
@@ -514,7 +532,7 @@ export default function ThreatIntelPage() {
                                 ) : (
                                   <Play size={12} className="text-allow" />
                                 )}
-                                Poll Now
+                                Fetch now
                               </Button>
                               <Button
                                 size="sm"
@@ -557,7 +575,7 @@ export default function ThreatIntelPage() {
                     STIX 2.1 Threat Objects Explorer
                   </CardTitle>
                   <p className="text-[12px] text-ink-muted mt-1">
-                    Query normalized Indicators, Attack Patterns, Malware signatures, and Vulnerabilities across workspace collections.
+                    What the firewall found in this workspace, and what your threat feeds sent.
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
@@ -610,7 +628,7 @@ export default function ThreatIntelPage() {
                   <FileCode size={32} className="mx-auto text-ink-muted/40 mb-2" />
                   <p className="text-[14px] font-medium text-ink-primary">No STIX objects in this query</p>
                   <p className="text-[12px] mt-1">
-                    Objects will populate automatically when security violations trigger or when external threat feeds are polled.
+                    They appear here when the firewall finds something, or when a threat feed is fetched.
                   </p>
                 </div>
               ) : (
@@ -706,10 +724,10 @@ export default function ThreatIntelPage() {
               <CardHeader>
                 <div className="flex items-center gap-2 mb-1">
                   <Activity size={16} className="text-accent" />
-                  <CardTitle className="text-[14px] font-semibold">Active IPS Rules</CardTitle>
+                  <CardTitle className="text-[14px] font-semibold">Signatures</CardTitle>
                 </div>
                 <p className="text-[12px] text-ink-muted">
-                  Export all active intrusion prevention rules and regex patterns as STIX 2.1 Patterned Indicators.
+                  Export the built-in signatures and your own as STIX 2.1 Indicators.
                 </p>
               </CardHeader>
               <CardContent className="pt-0">
@@ -800,7 +818,7 @@ export default function ThreatIntelPage() {
                 TAXII 2.1 Server Discovery & Endpoints
               </CardTitle>
               <p className="text-[12px] text-ink-muted">
-                Enterprise SIEM/TIP clients can connect directly to this server using standard TAXII 2.1 authentication.
+                SIEM and threat intelligence tools can read the collections of this workspace. They need a key from the API Keys page, sent as a bearer token.
               </p>
             </CardHeader>
             <CardContent className="space-y-4">
@@ -815,7 +833,7 @@ export default function ThreatIntelPage() {
 
                 <div className="p-3 rounded-lg bg-surface-elevated border border-hairline">
                   <p className="text-[11px] font-mono text-ink-muted uppercase">Default API Root</p>
-                  <p className="text-[13px] font-mono text-accent mt-1">/v1/taxii/api-root</p>
+                  <p className="text-[13px] font-mono text-accent mt-1">/v1/taxii/</p>
                   <p className="text-[11px] text-ink-muted mt-2">
                     Max content length: 10,485,760 bytes (10MB)
                   </p>
@@ -842,7 +860,7 @@ export default function ThreatIntelPage() {
             <div className="flex items-center justify-between border-b border-hairline pb-3">
               <div className="flex items-center gap-2">
                 <Radio size={18} className="text-accent" />
-                <h3 className="text-[15px] font-semibold text-ink-primary">Register Remote Threat Feed</h3>
+                <h3 className="text-[15px] font-semibold text-ink-primary">Add a threat feed</h3>
               </div>
               <button
                 onClick={() => setIsAddFeedModalOpen(false)}
@@ -854,10 +872,10 @@ export default function ThreatIntelPage() {
 
             <form onSubmit={handleCreateFeed} className="space-y-3 text-[12px]">
               <div>
-                <label className="block text-ink-muted mb-1 font-medium">Feed Friendly Name</label>
+                <label className="block text-ink-muted mb-1 font-medium">Name</label>
                 <Input
                   required
-                  placeholder="e.g. AlienVault OTX Community"
+                  placeholder="e.g. Our threat intelligence platform"
                   value={newFeed.name}
                   onChange={(e) => setNewFeed({ ...newFeed, name: e.target.value })}
                 />
@@ -867,7 +885,8 @@ export default function ThreatIntelPage() {
                 <label className="block text-ink-muted mb-1 font-medium">TAXII Server URL</label>
                 <Input
                   required
-                  placeholder="https://otx.alienvault.com/taxii"
+                  type="url"
+                  placeholder="https://taxii.example.com/taxii2/"
                   value={newFeed.taxii_url}
                   onChange={(e) => setNewFeed({ ...newFeed, taxii_url: e.target.value })}
                 />
@@ -875,10 +894,9 @@ export default function ThreatIntelPage() {
 
               <div className="grid grid-cols-2 gap-2">
                 <div>
-                  <label className="block text-ink-muted mb-1 font-medium">API Root</label>
+                  <label className="block text-ink-muted mb-1 font-medium">API Root (optional)</label>
                   <Input
-                    required
-                    placeholder="taxii2"
+                    placeholder="api1"
                     value={newFeed.api_root}
                     onChange={(e) => setNewFeed({ ...newFeed, api_root: e.target.value })}
                   />
@@ -887,7 +905,7 @@ export default function ThreatIntelPage() {
                   <label className="block text-ink-muted mb-1 font-medium">Collection ID</label>
                   <Input
                     required
-                    placeholder="user_community"
+                    placeholder="ID from the provider"
                     value={newFeed.collection_id}
                     onChange={(e) => setNewFeed({ ...newFeed, collection_id: e.target.value })}
                   />
@@ -905,15 +923,14 @@ export default function ThreatIntelPage() {
                     <option value="none">None (Public)</option>
                     <option value="bearer">Bearer Token</option>
                     <option value="basic">Basic Auth (user:pass)</option>
-                    <option value="api_key">API Key Header</option>
                   </select>
                 </div>
                 <div>
-                  <label className="block text-ink-muted mb-1 font-medium">Poll Interval (min)</label>
+                  <label className="block text-ink-muted mb-1 font-medium">Fetch every (minutes)</label>
                   <Input
                     type="number"
-                    min={5}
-                    max={1440}
+                    min={15}
+                    max={10080}
                     value={newFeed.poll_interval_minutes}
                     onChange={(e) =>
                       setNewFeed({ ...newFeed, poll_interval_minutes: parseInt(e.target.value) || 60 })
@@ -926,8 +943,9 @@ export default function ThreatIntelPage() {
                 <div>
                   <label className="block text-ink-muted mb-1 font-medium">Credentials / Token</label>
                   <Input
+                    required
                     type="password"
-                    placeholder="Auth secret or API key"
+                    placeholder={newFeed.auth_type === "basic" ? "user:password" : "Token"}
                     value={newFeed.auth_credentials}
                     onChange={(e) => setNewFeed({ ...newFeed, auth_credentials: e.target.value })}
                   />
@@ -944,7 +962,7 @@ export default function ThreatIntelPage() {
                 </Button>
                 <Button type="submit" disabled={addingFeed} className="gap-1.5">
                   {addingFeed ? <RefreshCw size={13} className="animate-spin" /> : <Plus size={13} />}
-                  Register Feed
+                  Add feed
                 </Button>
               </div>
             </form>

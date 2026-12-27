@@ -31,6 +31,7 @@ PUBLIC_ROUTES = {
     ("GET", "/v1/rbac/permissions"),
     ("GET", "/v1/review/{review_token}/status"),
     ("GET", "/v1/simulation/knowledge"),
+    ("GET", "/v1/taxii/"),
     ("GET", "/v1/taxii/api-root"),
     ("GET", "/v1/taxii/discovery"),
     ("POST", "/v1/auth/change-password"),

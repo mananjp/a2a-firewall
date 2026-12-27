@@ -37,6 +37,8 @@ from a2a_firewall.db.models import (
     Violation,
     WorkflowInstance,
 )
+from a2a_firewall.detection.indicators import find_indicators
+from a2a_firewall.detection.ips_signatures import get_engine
 from a2a_firewall.detection.layer0_preflight import preflight
 from a2a_firewall.detection.layer1_schema import validate_schema
 from a2a_firewall.detection.layer2_permissions import check_permissions
@@ -743,50 +745,48 @@ async def run_inspection(
     risk_score = min(1.0, risk_score + rule_result["risk_delta"])
     matched_rule_id = rule_result.get("matched_rule_id")
 
-    # ---------- IPS Signature Scan (new) ----------
+    # ---------- Built-in signatures and the workspace's own threat indicators ----------
     ips_mode = getattr(workspace, "ips_mode", None) or settings.IPS_DEFAULT_MODE
+    ips_matches = get_engine().scan(payload_str, ips_mode=ips_mode)
     try:
-        from a2a_firewall.detection.ips_signatures import get_engine
-
-        ips_engine = get_engine()
-        ips_matches = ips_engine.scan(payload_str, ips_mode=ips_mode)
-        for sig_match in ips_matches:
-            if sig_match["action"] != "alert":
-                violations.append(
-                    {
-                        "layer": "rule",
-                        "violation_type": f"ips_signature_{sig_match['category']}",
-                        "severity": sig_match["severity"],
-                        "details": {
-                            "signature_id": sig_match["signature_id"],
-                            "category": sig_match["category"],
-                            "description": sig_match["description"],
-                            "mitre_technique": sig_match.get("mitre_technique"),
-                            "ips_action": sig_match["action"],
-                        },
-                    }
-                )
-                sig_risk = {"critical": 0.9, "high": 0.7, "medium": 0.4, "low": 0.2}.get(
-                    sig_match["severity"], 0.3
-                )
-                risk_score = min(1.0, risk_score + sig_risk)
-
-        if ips_matches:
-            trace_events.append(
+        ips_matches += await find_indicators(db, workspace.id, request_data["payload"], ips_mode)
+    except Exception:
+        logger.exception("Checking for the threat indicators of a workspace failed")
+    for sig_match in ips_matches:
+        if sig_match["action"] != "alert":
+            violations.append(
                 {
-                    "name": "firewall.ips_signatures",
-                    "span_id": uuid.uuid4().hex,
-                    "parent_span_id": parent_span_id,
-                    "duration_ms": 0,
-                    "attributes": {
-                        "matches_count": len(ips_matches),
-                        "ips_mode": ips_mode,
-                        "signature_ids": [m["signature_id"] for m in ips_matches],
+                    "layer": "rule",
+                    "violation_type": f"ips_signature_{sig_match['category']}",
+                    "severity": sig_match["severity"],
+                    "details": {
+                        "signature_id": sig_match["signature_id"],
+                        "category": sig_match["category"],
+                        "description": sig_match["description"],
+                        "mitre_technique": sig_match.get("mitre_technique"),
+                        "ips_action": sig_match["action"],
                     },
                 }
             )
-    except Exception:
-        pass  # IPS scan failure must not block the pipeline
+            sig_risk = {"critical": 0.9, "high": 0.7, "medium": 0.4, "low": 0.2}.get(
+                sig_match["severity"], 0.3
+            )
+            risk_score = min(1.0, risk_score + sig_risk)
+
+    if ips_matches:
+        trace_events.append(
+            {
+                "name": "firewall.ips_signatures",
+                "span_id": uuid.uuid4().hex,
+                "parent_span_id": parent_span_id,
+                "duration_ms": 0,
+                "attributes": {
+                    "matches_count": len(ips_matches),
+                    "ips_mode": ips_mode,
+                    "signature_ids": [m["signature_id"] for m in ips_matches],
+                },
+            }
+        )
 
     # ---------- PII / Compliance pattern scan (new) ----------
     try:
