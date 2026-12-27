@@ -1,147 +1,143 @@
-# Enterprise Onboarding & Architecture Guide — A2A Firewall
+# Onboarding Guide
 
-Welcome to **A2A Firewall**, the zero-trust inter-agent security and governance mesh. This guide walks security engineering, platform, and AI development teams through onboarding enterprise agent fleets into the A2A mesh.
+How a company starts with A2A Firewall: first watch without any effect on the agents, then enforce. Two weeks of watching are usually enough to see every regular task of an agent at least once.
 
----
-
-## 🏛️ System Topology
-
-A2A Firewall operates as a centralized governance control plane and distributed edge enforcement mesh:
-
-```
-                                ╔══════════════════════════════════════════╗
-                                ║    A2A SECURITY CONTROL PLANE (Next.js)  ║
-                                ║  • Multi-Tenant RBAC & SCIM 2.0 Identity ║
-                                ║  • Live SOC Alert & Review Queue         ║
-                                ║  • Compliance Posture (RBI/DPDP/HIPAA)   ║
-                                ║  • Central Token Spend & Ledger Records  ║
-                                ╚══════════════════════════════════════════╝
-                                                     ▲
-                                                     │ Telemetry / Approvals
-                                                     ▼
-    ┌─────────────────────────────────────────────────────────────────────────────────────────────┐
-    │                            A2A DISTRIBUTED INTERCEPTION TIERS                               │
-    │                                                                                             │
-    │  [Tier A: Container Sidecars]       [Tier B: Kernel eBPF Filters]     [MCP Tool Gateways]   │
-    │  • docker-compose / k8s pods        • Linux cgroup/connect4 filter     • stdio / SSE bridge │
-    │  • Zero agent code changes          • Impossible to bypass socket drop • Claude / Cursor    │
-    └─────────────────────────────────────────────────────────────────────────────────────────────┘
-                                                     ▲
-                                                     │ Intercept
-                                                     ▼
-                                      ┌─────────────────────────────┐
-                                      │    AUTONOMOUS AI AGENTS     │
-                                      │ LangGraph • CrewAI • AutoGen│
-                                      └─────────────────────────────┘
-```
+| Step | What happens | Effect on your agents |
+| :--- | :--- | :--- |
+| 1. Install | Server and dashboard run in your own network | None |
+| 2. Connect | Agents send their messages through the firewall | About 50 ms per message, measured on a laptop |
+| 3. Watch | Log-only mode records what would have been stopped | None |
+| 4. Decide | You allow what is right and fix what isn't | None |
+| 5. Enforce | Messages that break a rule are blocked or wait for a person | As decided |
 
 ---
 
-## 🚀 5-Step Enterprise Onboarding
+## 1. Install
 
-### Step 1: Identity & SCIM 2.0 Integration
-Connect your enterprise Identity Provider (**Okta**, **Microsoft Entra ID / Azure AD**, or **OneLogin**) to automatically sync users, SOC analysts, and security admins:
+Follow the [quickstart](../README.md#-quickstart). It is made for your own computer. For a server that other people and agents reach, do this before the first start:
 
-1. Navigate to **Dashboard &rarr; SCIM Integration** (`/dashboard/scim`).
-2. Generate an encrypted SCIM OAuth Bearer Token.
-3. Configure the SCIM Base URL (`https://your-firewall-domain.com/scim/v2`) and Bearer Token in your IdP application settings.
-4. Verify user synchronization under **Dashboard &rarr; Access & RBAC** (`/dashboard/rbac`).
-5. Single sign-on is not available yet, so synced people join with an invite link. Click the link icon next to their name and send it to them. Removing them in your identity provider ends their access at once.
+1. In `backend/.env`, set your own `SECRET_KEY` and `API_KEY_SALT`, and `DEBUG=false`. With the example values and `DEBUG=false`, the server refuses to start.
+2. Create a file `.env` next to `docker-compose.yml`. The database takes the password on its first start, so choose it now:
 
----
-
-### Step 2: Register Agents & Provision Ed25519 Keys
-Every autonomous agent requires a cryptographic identity within its workspace:
-
-1. Under **Dashboard &rarr; Agents**, click **Register New Agent**.
-2. Generate an Ed25519 keypair:
-   ```python
-   from a2a_firewall import A2AFirewall
-   keypair = A2AFirewall.generate_keypair()
-   print("Public Key:", keypair["public_key"])
-   print("Private Key:", keypair["private_key"])
+   ```bash
+   POSTGRES_PASSWORD=<letters and digits only>
+   BIND_ADDRESS=127.0.0.1
    ```
-3. Store the `private_key` securely in your secret manager (HashiCorp Vault, AWS Secrets Manager, or Kubernetes Secrets).
-4. Register the `public_key` with A2A Firewall to enable non-repudiable multi-hop message signing.
 
----
+   With this address, ports 3000 and 8000 answer only on the server itself, so everything goes through your HTTPS proxy.
+3. Put an HTTPS proxy in front. This is the whole configuration for [Caddy](https://caddyserver.com) on the same server:
 
-### Step 3: Configure Role-Based Access Control (RBAC) & Capabilities
-**People** get a role. Under **Dashboard &rarr; Access & RBAC**, click **Invite Member**, choose the role, and send them the link it creates. The link works once and expires after 7 days.
+   ```
+   firewall.example.com {
+       @api path /v1/* /scim/* /health
+       reverse_proxy @api 127.0.0.1:8000
+       reverse_proxy 127.0.0.1:3000
+   }
+   ```
+
+People and agents then use the same address, and agents keep working while the dashboard restarts. IP rules and the audit log get the caller's address from the proxy; with more than one proxy, set `TRUSTED_PROXY_COUNT`.
+
+The [runbook](RUNBOOK.md) lists all settings, the [backup guide](database_backup_runbook.md) covers the database.
+
+Then, in the dashboard:
+
+1. Create your workspace under **Provision**.
+2. On **Workspace**, set **Mode** to **Log only** and save. A note on every page now says that the firewall lets everything pass.
+3. On **Access & RBAC**, invite your colleagues. The link works once and expires after 7 days; send it to them yourself.
 
 | Role | What they can do |
 | :--- | :--- |
 | `viewer` | See the dashboard. Cannot open held messages or change anything. |
 | `developer` | Register agents and run simulations. |
 | `auditor` | Read and export logs, and see held messages. Cannot change anything. |
-| `soc_analyst` | Handle alerts, and approve or reject held messages. |
-| `security_admin` | All of the above, plus policies, network rules, retention and compliance. |
+| `soc_analyst` | Handle alerts, approve or reject held messages, stop all agents. |
+| `security_admin` | All of the above, plus policies, the mode, network rules, retention and compliance. |
 | `admin` | Everything except billing, which belongs to the workspace owner. |
 
-The workspace key and API keys have full access, whatever the role of the person using them. Give them only to services that need them.
+The workspace key and API keys have full access, whatever the role of the person using them. Give them only to services that need them. Your identity provider can also create and deactivate people through SCIM 2.0; single sign-on is not available yet.
 
-**Agents** get the minimum capabilities they need:
+## 2. Connect your agents
 
-| Agent Persona | Recommended Role | Permitted Capabilities |
-| :--- | :--- | :--- |
-| **Supervisor / Planner** | `agent_coordinator` | `task:dispatch`, `delegation:mint`, `tool:read` |
-| **Research Worker** | `worker_read_only` | `tool:search`, `db:select` |
-| **Execution Worker** | `worker_restricted` | `tool:write_sandbox`, `api:post_internal` |
+On **Agent Registry**, register each agent and copy its key; it is shown only once. Fill in what an auditor asks first:
 
----
+- **Owner**: the person who answers for the agent.
+- **Purpose**: what it is for, in one sentence.
+- **Autonomy**: whether it only suggests, acts after a person agreed, or acts on its own.
 
-### Step 4: Set Monthly Spend Limits & Token Quotas
-Prevent runaway agent loops and unexpected LLM billing spikes:
+Then send its messages through the firewall, with the [Python or TypeScript SDK](../README.md#-sdk-installation--usage), the [API](../README.md#-api-reference) or a [framework guide](../README.md#-framework-integrations).
 
-1. Navigate to **Dashboard &rarr; Spend Limits** (`/dashboard/spend`).
-2. Set workspace-wide and per-agent monthly dollar budgets (e.g. `$500.00 / month`).
-3. Select enforcement action:
-   - **`block`**: Instantly returns `403 SPEND_LIMIT_EXCEEDED` on quota breach.
-   - **`warn`**: Generates high-priority SOC alert while keeping service online.
+**If the firewall can't be reached**, the SDK decides by its `fail_mode`. During a trial, choose `open`: the message passes without a check, with a warning in the agent's log. With `closed`, it is blocked. A request that the firewall refuses, for example because the key is wrong or the agent is suspended, is an error in both cases.
 
----
+Optionally, an agent can sign its messages with an Ed25519 key. The firewall then recognises messages that were changed or sent by someone else.
 
-### Step 5: Recommended 3-Phase Rollout Strategy
+## 3. Watch in log-only mode
 
-To onboard production fleets without breaking existing agent workflows, follow this gradual enablement strategy:
+Every message goes through the same checks as later. The agent always gets `"decision": "allow"`; the real verdict is stored, and also returned as `log_only`:
 
-```
-  PHASE 1: MONITOR & LEARN (Week 1)
-  • Deploy A2A in "Fail-Open" mode with audit logging.
-  • Gather baseline traffic, token consumption, and edge-case patterns.
-  • Fine-tune regex rules and false-positive thresholds.
-       │
-       ▼
-  PHASE 2: HUMAN-IN-THE-LOOP REVIEW (Week 2)
-  • Enable "Review Mode" for medium-risk traffic (0.5 <= Risk <= 0.8).
-  • Flagged requests route to SOC Review Queue for 1-click analyst approval.
-  • Train analysts on honeypot canary alerts and delegation lineage graphs.
-       │
-       ▼
-  PHASE 3: FULL ZERO-TRUST ENFORCEMENT (Week 3+)
-  • Enable "Fail-Closed" mode.
-  • Deterministic gates block prompt injections and SQLi in < 1ms.
-  • Macaroon caveat attenuation prevents privilege amplification across all hops.
+```json
+{
+  "decision": "allow",
+  "allowed_to_proceed": true,
+  "log_only": {"decision": "block", "reason": "permission_denied"}
+}
 ```
 
+What you see in the dashboard:
+
+- **Overview** marks these messages with "would block" or "would hold", and the note on top counts them.
+- **Evidence Envelopes** has the signed record of each decision.
+
+The numbers of a whole period come from the API, for your own report:
+
+```bash
+curl "https://firewall.example.com/v1/compliance/activity?start=2027-01-04&end=2027-01-18" \
+  -H "Authorization: Bearer <key>"
+```
+
+They contain each agent with its owner, the permissions it has and those it used, connections that nobody allowed, findings with the ids of their evidence, and what a person approved. There is no message content in them.
+
+What log-only mode does **not** change:
+
+- **What a person stopped stays stopped**: suspended agents, quarantined workflows, and "stop all agents".
+- The limit of messages per minute, and network rules, still refuse requests.
+- The **transparent proxy** and the **MCP gateway** have checks of their own, which block in every mode. Leave them out while you only want to watch.
+
+A message that passed in log-only mode is judged again when it is sent again in enforce mode.
+
+## 4. Decide
+
+Go through what would have been stopped, the most frequent first:
+
+| Finding | What to do |
+| :--- | :--- |
+| `sender_not_permitted` | The verdict is `permission_denied`. Is this connection right? If yes: **Agent Registry → May send to**. If not, the agent does something it shouldn't. |
+| `unknown_receiver` | Register the receiver, or correct the name in the agent. |
+| `sensitive_resource_access` | The agent moves money or changes sensitive data. Decide whether a person should approve this. |
+| Personal data, secrets | Remove them from the message, or hide them with a [DLP rule](../README.md#-core-capabilities). |
+| Attack patterns | Look at the evidence. If your agents send such text for a good reason, tell the people who run the firewall before you allow it. |
+
+Then add the rules your company needs under **Firewall Policies** and, if your agents report their costs, monthly budgets under **Spend & Budgets**.
+
+## 5. Enforce
+
+When nothing would be stopped that should pass, set **Mode** to **Enforce**. Switch at a quiet time, with someone watching **Review Queue** on the first day, and choose what the SDK does when the firewall can't be reached (`fail_mode`). You can go back to log-only mode at any time.
+
+**If something goes wrong**: **Agent Registry → Stop all agents** refuses every message in every mode until someone resumes them. It needs the role `soc_analyst` or higher, or a key:
+
+```bash
+curl -X POST https://firewall.example.com/v1/agents/stop-all \
+  -H "Authorization: Bearer <key>" -H "Content-Type: application/json" \
+  -d '{"reason": "Wrong refunds since 14:00"}'
+
+curl -X POST https://firewall.example.com/v1/agents/resume-all -H "Authorization: Bearer <key>"
+```
+
+It stops messages that go through the firewall. An agent that also has other ways to reach a system can still use those, so remove its other credentials. Who stopped and resumed the agents, when and why is in the audit log. Try it once before you need it.
+
 ---
 
-## 🔍 Continuous Auditing & Regulatory Evidence Bundles
+## For an audit
 
-When preparing for SOC 2 Type II, ISO 27001, RBI, DPDP, HIPAA, or PCI-DSS audits:
-
-1. Navigate to **Dashboard &rarr; Compliance Posture** (`/dashboard/compliance`).
-2. Review the live readiness score across all 6 compliance frameworks.
-3. Click **Export Audit Evidence Bundle** to download pre-compiled JSON/CSV reports containing:
-   - Cryptographic Ed25519 hash chains
-   - Policy change histories with admin user attribution
-   - PII redaction verification records
-   - Data retention purge proof certificates
-
----
-
-## 🆘 Support & Resources
-
-- **GitHub Repository**: [github.com/mananjp/a2a-firewall](https://github.com/mananjp/a2a-firewall)
-- **Deployment Guide**: [docs/deployment-guide.md](deployment-guide.md)
-- **Framework Integrations**: [LangGraph](integrations/langgraph.md) · [CrewAI](integrations/crewai.md) · [AutoGen](integrations/autogen.md) · [MCP](integrations/mcp.md)
+- **Evidence**: every decision is signed. `GET /v1/evidence/{id}/verify` checks one; the public key is on **Identity & Keys**.
+- **Audit log**: every change to agents, policies, members, keys and settings, with export as CSV or JSON.
+- **Compliance**: rule packs for several regulations, with a report and an export. They help you to show what you do; they don't make a company compliant on their own.
