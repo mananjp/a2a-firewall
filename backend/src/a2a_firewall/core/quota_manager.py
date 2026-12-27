@@ -8,6 +8,7 @@ from sqlalchemy import select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from a2a_firewall.core.config import settings
 from a2a_firewall.db.models import Account, AccountWorkspace, UsageMeter
 
 
@@ -73,6 +74,16 @@ TIER_LIMITS: dict[str, TierLimits] = {
 }
 
 
+def effective_tier(subscribed: str | None) -> str:
+    """The tier an account subscribed to, or the one everybody has here if that is higher."""
+    tiers = list(TIER_LIMITS)
+    return max(
+        subscribed or "free",
+        settings.DEFAULT_TIER,
+        key=lambda tier: tiers.index(tier) if tier in tiers else 0,
+    )
+
+
 async def get_workspace_tier(workspace_id: uuid.UUID, db: AsyncSession) -> str:
     """Resolve the tier of the workspace owner."""
     # Find the owner of this workspace
@@ -84,9 +95,7 @@ async def get_workspace_tier(workspace_id: uuid.UUID, db: AsyncSession) -> str:
     )
     res = await db.execute(stmt)
     owner = res.scalar_one_or_none()
-    if owner:
-        return owner.tier or "free"
-    return "free"
+    return effective_tier(owner.tier if owner else None)
 
 
 _UNLIMITED = 999_999_999

@@ -21,7 +21,7 @@ py -3.12 -m venv .venv
 
 # 3. Copy env template
 cp .env.example .env
-# Edit .env: add your GROQ_API_KEY
+# Edit .env if needed (the example works for your own computer)
 
 # 4. From repo root: start the stack
 cd ..
@@ -230,11 +230,12 @@ All settings live in `backend/src/a2a_firewall/core/config.py` and read from `.e
 | Setting | Default | Purpose |
 |---|---|---|
 | `DATABASE_URL` | (required) | Postgres connection string |
-| `GROQ_API_KEY` | (required) | Groq API key for layer 4 |
+| `GROQ_API_KEY` | empty | Optional: Groq API key for layer 4. Without it, messages are checked without an LLM |
+| `DEFAULT_TIER` | `free` | Tier of accounts without a subscription; `enterprise` for an installation of your own (no limits) |
 | `SECRET_KEY` | (required) | Used for any JWT signing (future) |
 | `API_KEY_SALT` | (required) | Salt for API key hashing |
 | `DEBUG` | false | SQLAlchemy echo + FastAPI debug |
-| `ALLOWED_ORIGINS` | `http://localhost:5173` | CORS allow-list (comma-separated) |
+| `ALLOWED_ORIGINS` | `http://localhost:3000` | Addresses of the dashboard, comma-separated (CORS) |
 | `MAX_PAYLOAD_BYTES` | 102400 | Layer 0 preflight size limit |
 | `ALLOW_PRIVATE_URLS` | false | Lets workspaces use LLM servers, threat feeds and callbacks on private addresses and without https, such as a local Ollama. Only for an installation of your own: anyone who can sign up could make the server contact its internal network |
 | `DEFAULT_FAIL_MODE` | closed | Workspace fail_mode default |

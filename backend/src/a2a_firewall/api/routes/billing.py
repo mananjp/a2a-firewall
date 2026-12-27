@@ -13,6 +13,7 @@ from a2a_firewall.api.deps import get_current_account
 from a2a_firewall.core.actor import Actor
 from a2a_firewall.core.audit_logger import add_audit_entry
 from a2a_firewall.core.config import settings
+from a2a_firewall.core.quota_manager import effective_tier
 from a2a_firewall.core.razorpay_client import RazorpayClientError, razorpay_client
 from a2a_firewall.db.database import get_db
 from a2a_firewall.db.models import Account, AccountWorkspace, BillingSubscription, Workspace
@@ -482,7 +483,7 @@ async def get_subscription(
             pass
 
     return {
-        "tier": current_account.tier,
+        "tier": effective_tier(current_account.tier),
         "subscription": {
             "id": str(sub.id),
             "razorpay_subscription_id": sub.razorpay_subscription_id,

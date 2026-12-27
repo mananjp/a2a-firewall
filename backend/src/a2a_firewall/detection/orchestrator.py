@@ -873,13 +873,8 @@ async def run_inspection(
     llm_client, skip_reason, _ = await get_llm_client_for_workspace(
         getattr(workspace, "id", None), db
     )
-    # If no BYOK config is found in the DB, but settings.GROQ_API_KEY is available (e.g. dev/test mode),
-    # fallback to platform Groq so tests without mock BYOK pass seamlessly.
-    if (
-        skip_reason == "no_llm_key_configured"
-        and settings.GROQ_API_KEY
-        and settings.GROQ_API_KEY != ""
-    ):
+    # A workspace without an LLM of its own uses the one of this installation, if there is one
+    if skip_reason == "no_llm_key_configured" and settings.GROQ_API_KEY:
         skip_reason = None
 
     tier = await get_workspace_tier(workspace.id, db)

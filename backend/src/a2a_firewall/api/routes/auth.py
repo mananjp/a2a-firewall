@@ -30,6 +30,7 @@ from a2a_firewall.core.actor import Actor
 from a2a_firewall.core.audit_logger import add_audit_entry
 from a2a_firewall.core.config import is_demo_email, settings
 from a2a_firewall.core.jwt_auth import create_access_token
+from a2a_firewall.core.quota_manager import effective_tier
 from a2a_firewall.core.security import generate_api_key, hash_api_key, replace_workspace_key
 from a2a_firewall.db.database import get_db
 from a2a_firewall.db.models import (
@@ -324,7 +325,7 @@ def _signed_in(
             "email": account.email,
             "full_name": account.full_name,
             "avatar_url": account.avatar_url,
-            "tier": account.tier,
+            "tier": effective_tier(account.tier),
         },
         "message": message,
     }
@@ -525,7 +526,7 @@ async def login(body: LoginRequest, db: AsyncSession = Depends(get_db)) -> dict[
     return _signed_in(
         account,
         ws,
-        f"Login successful. Active plan: {account.tier.capitalize()}",
+        f"Login successful. Active plan: {effective_tier(account.tier).capitalize()}",
         key_replaced=key_replaced,
     )
 
@@ -566,7 +567,7 @@ async def get_me(
             "email": account.email,
             "full_name": account.full_name,
             "avatar_url": account.avatar_url,
-            "tier": account.tier,
+            "tier": effective_tier(account.tier),
             "provider": account.provider,
             "has_password": has_password,
             "created_at": account.created_at.isoformat() if account.created_at else None,

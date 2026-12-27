@@ -31,11 +31,14 @@ export function PermissionsDialog({
   const mayChange = can("agents:write");
   const [permissions, setPermissions] = useState<AgentPermission[] | null>(null);
   const [blockedByDefault, setBlockedByDefault] = useState(true);
-  const [receiver, setReceiver] = useState(others[0]?.id ?? "");
+  const [chosen, setChosen] = useState("");
   const [taskType, setTaskType] = useState("");
   const [decision, setDecision] = useState("allow");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  // An agent that was registered a moment ago can appear while this is open
+  const receiver = chosen || others[0]?.id || "";
 
   const load = useCallback(async () => {
     try {
@@ -191,7 +194,7 @@ export function PermissionsDialog({
             <Select
               label="To"
               value={receiver}
-              onChange={(e) => setReceiver(e.target.value)}
+              onChange={(e) => setChosen(e.target.value)}
               options={others.map((a) => ({ value: a.id, label: a.name }))}
             />
             <Input

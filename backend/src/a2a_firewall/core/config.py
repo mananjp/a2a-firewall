@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from typing import Literal
 from urllib.parse import parse_qs, urlsplit, urlunsplit
 
 from pydantic import model_validator
@@ -67,7 +68,8 @@ class Settings(BaseSettings):
         self.DATABASE_URL = urlunsplit(parts._replace(query=""))
         return self
 
-    GROQ_API_KEY: str = "test_key"
+    # For workspaces without an LLM of their own. Empty: they are checked without an LLM.
+    GROQ_API_KEY: str = ""
     GROQ_MODEL: str = "openai/gpt-oss-120b"
     GROQ_TIMEOUT_SECONDS: float = 2.0
     GROQ_CACHE_TTL_SECONDS: int = 3600
@@ -78,7 +80,7 @@ class Settings(BaseSettings):
     SECRET_KEY: str = "test-secret-key"
     API_KEY_SALT: str = "test-salt"
     DEBUG: bool = False
-    ALLOWED_ORIGINS: str = "http://localhost:5173"
+    ALLOWED_ORIGINS: str = "http://localhost:3000"
     MAX_PAYLOAD_BYTES: int = 102400
     DEFAULT_FAIL_MODE: str = "closed"
     WORKSPACE_DEFAULT_DENY: bool = True
@@ -136,6 +138,9 @@ class Settings(BaseSettings):
     ENABLE_DEMO_PERSONAS: bool = False
     # Lets any signed-in user switch tier without paying. Local demos only.
     ENABLE_DEMO_BILLING: bool = False
+    # The tier of accounts without a subscription. "enterprise" (no limits, LLM checks) is for
+    # installations of your own, where nobody has to pay for a plan.
+    DEFAULT_TIER: Literal["free", "pro", "team", "enterprise"] = "free"
 
     # Lets workspaces use LLM servers, threat feeds and callbacks on private addresses and
     # without https, such as a local Ollama. Only for installations of your own: with it,

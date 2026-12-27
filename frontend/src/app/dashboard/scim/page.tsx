@@ -44,9 +44,10 @@ export default function ScimPage() {
     10000
   );
 
-  const scimBaseUrl = typeof window !== "undefined"
-    ? `${window.location.origin.replace("5173", "8000")}/scim/v2`
-    : "http://localhost:8000/scim/v2";
+  // Without an API address of its own, the dashboard's server passes /scim on
+  const scimBaseUrl = `${
+    process.env.NEXT_PUBLIC_API_URL || (typeof window !== "undefined" ? window.location.origin : "")
+  }/scim/v2`;
 
   async function handleGenerateToken() {
     setGenerating(true);
