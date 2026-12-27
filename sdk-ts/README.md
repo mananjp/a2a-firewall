@@ -39,7 +39,7 @@ const firewall = new A2AFirewall({
   agentId: 'agent-planner-01',
   workspaceId: 'ws-primary',
   agentPrivateKey: 'ed25519-private-key-hex',  // optional: enables signing
-  failMode: 'closed',
+  failMode: 'closed',  // if the firewall can't be reached: 'closed' blocks, 'open' lets it pass
 });
 
 // 1. Send task through firewall
@@ -53,6 +53,10 @@ console.log(`Decision: ${response.decision}`);       // "allow" | "block" | "rev
 console.log(`Risk score: ${response.riskScore}`);   // 0.0 to 1.0
 console.log(`Evidence ID: ${response.evidenceId}`); // Ed25519 signed decision envelope
 ```
+
+**If the firewall can't be reached**, answers with an error (429 or 5xx) or takes too long, `failMode: 'open'` lets the message pass and logs a warning, so your agent keeps working. `'closed'` throws an error instead. A refused request, for example because of a wrong key, always throws one.
+
+**In log-only mode** (a setting of the workspace) every message is allowed, and `response.logOnly` says what would have happened: `{ decision: 'block', reason: 'permission_denied' }`.
 
 ---
 

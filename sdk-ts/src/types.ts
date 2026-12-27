@@ -26,6 +26,8 @@ export interface FirewallResponse {
   latencyMs: number;
   traceId?: string;
   evidenceId?: string;
+  /** In log-only mode: what the firewall would have decided, and why. The message passed. */
+  logOnly?: { decision: 'allow' | 'block' | 'review' | 'rate_limited'; reason: string | null };
 }
 
 export interface Violation {

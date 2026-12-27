@@ -138,6 +138,64 @@ def test_fail_open_mode():
     assert resp.latency_ms == -1
 
 
+def _answer(status):
+    import httpx
+
+    request = httpx.Request("POST", "http://localhost:8000/v1/firewall/inspect")
+    return httpx.Response(status, request=request, json={})
+
+
+@pytest.mark.parametrize("problem", ["refused", 429, 500, 502, 503])
+def test_an_unavailable_firewall_does_not_stop_the_agent_when_open(problem, caplog):
+    import httpx
+
+    fw = make_fw(fail_mode="open")
+    with patch.object(fw._http, "post") as post:
+        if problem == "refused":
+            post.side_effect = httpx.ConnectError("connection refused")
+        else:
+            post.return_value = _answer(problem)
+        resp = fw.send("receiver-id", "research", {"query": "test"})
+    assert (resp.allowed, resp.latency_ms) == (True, -1)
+    assert "was not checked" in caplog.text
+
+
+@pytest.mark.parametrize("fail_mode", ["open", "closed"])
+@pytest.mark.parametrize("status", [401, 403, 422])
+def test_a_refused_request_is_reported_in_both_modes(fail_mode, status):
+    fw = make_fw(fail_mode=fail_mode)
+    with patch.object(fw._http, "post", return_value=_answer(status)):
+        with pytest.raises(RuntimeError, match=str(status)):
+            fw.send("receiver-id", "research", {"query": "test"})
+
+
+def test_no_connection_stops_the_message_when_closed():
+    import httpx
+
+    fw = make_fw(fail_mode="closed")
+    with patch.object(fw._http, "post", side_effect=httpx.ConnectError("refused")):
+        with pytest.raises(FirewallBlockedError) as exc:
+            fw.send("receiver-id", "research", {"query": "test"})
+    assert exc.value.reason == "firewall_unreachable"
+
+
+def test_log_only_mode_says_what_would_have_happened():
+    fw = make_fw()
+    mock_resp = MagicMock()
+    would = {"decision": "block", "reason": "permission_denied"}
+    mock_resp.json.return_value = {
+        "task_id": "task-1",
+        "decision": "allow",
+        "allowed_to_proceed": True,
+        "risk_score": 1.0,
+        "log_only": would,
+    }
+    with patch.object(fw._http, "post", return_value=mock_resp):
+        resp = fw.send("receiver-id", "research", {"query": "test"})
+    assert resp.allowed is True
+    assert resp.log_only == would
+
+
 def test_fail_closed_mode():
     import httpx
 
