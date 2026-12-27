@@ -17,7 +17,8 @@ export interface Workspace {
   compliance_frameworks?: string[];
   ips_mode?: string;
   created_at: string;
-  access: {
+  /** What the signed-in person may do. An older server does not send it. */
+  access?: {
     name: string;
     kind: "user" | "workspace_key" | "api_key";
     role: string;
@@ -93,7 +94,8 @@ export interface ReviewItem {
   decision_reason: string | null;
   /** The policy that asked for a review, if one did. */
   policy: string | null;
-  violations: Array<{ type: string; severity: Severity }>;
+  /** What the checks found. An older server does not send it. */
+  violations?: Array<{ type: string; severity: Severity }>;
   reviewer_notes: string | null;
   decided_by: string | null;
   decided_at: string | null;

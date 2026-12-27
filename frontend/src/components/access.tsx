@@ -50,7 +50,7 @@ export function AccessProvider({ children }: { children: ReactNode }) {
       workspace,
       refused,
       can: (permission) =>
-        !permission || !workspace || workspace.access.permissions.includes(permission),
+        !permission || (workspace?.access?.permissions.includes(permission) ?? true),
     }),
     [me, workspace, refused]
   );

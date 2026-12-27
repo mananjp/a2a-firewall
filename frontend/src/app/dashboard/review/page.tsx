@@ -23,6 +23,7 @@ const GAPS: Record<string, string> = {
 };
 
 function whyHeld(r: ReviewItem): string {
+  if (!r.violations) return r.decision_reason ?? "Not recorded";
   const reasons = r.violations.map(
     (v) => GAPS[v.type] ?? `Found: ${v.type.replaceAll("_", " ")} (${v.severity})`
   );
@@ -46,10 +47,11 @@ export default function ReviewQueuePage() {
     useCallback((_signal) => review.list(), []),
     4000
   );
-  const { data: decided, refresh: refreshDecided } = usePolling<ReviewItem[]>(
+  const { data: latest, refresh: refreshDecided } = usePolling<ReviewItem[]>(
     useCallback((_signal) => review.list("decided"), []),
     15000
   );
+  const decided = latest?.filter((r) => r.decided_at) ?? [];
 
   async function onDecide(token: string, action: "approve" | "reject") {
     setError(null);
@@ -197,7 +199,7 @@ export default function ReviewQueuePage() {
         </div>
       )}
 
-      {decided && decided.length > 0 && (
+      {decided.length > 0 && (
         <Card>
           <h2 className="text-[14px] font-semibold text-ink-primary mb-3">Recent decisions</h2>
           <div className="overflow-x-auto">

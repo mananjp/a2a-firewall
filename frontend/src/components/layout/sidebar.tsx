@@ -123,10 +123,10 @@ export function Sidebar() {
     window.location.assign("/dashboard");
   }
 
-  const isOwner = !workspace || workspace.access.role === "owner";
+  const role = workspace?.access?.role ?? "owner";
   const sections = SECTIONS.map((section) => ({
     ...section,
-    items: section.items.filter((i) => can(i.permission) && (isOwner || !i.ownerOnly)),
+    items: section.items.filter((i) => can(i.permission) && (role === "owner" || !i.ownerOnly)),
   })).filter((section) => section.items.length > 0);
 
   return (
@@ -211,7 +211,7 @@ export function Sidebar() {
               {sessionToken && me ? me.account.email : "Signed in with a key"}
             </div>
             <div className="truncate text-ink-muted">
-              {sessionToken && `${roleName(workspace.access.role)} · `}
+              {sessionToken && `${roleName(role)} · `}
               {workspace.name}
             </div>
           </div>
