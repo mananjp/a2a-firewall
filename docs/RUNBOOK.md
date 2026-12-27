@@ -236,6 +236,7 @@ All settings live in `backend/src/a2a_firewall/core/config.py` and read from `.e
 | `DEBUG` | false | SQLAlchemy echo + FastAPI debug |
 | `ALLOWED_ORIGINS` | `http://localhost:5173` | CORS allow-list (comma-separated) |
 | `MAX_PAYLOAD_BYTES` | 102400 | Layer 0 preflight size limit |
+| `ALLOW_PRIVATE_URLS` | false | Lets workspaces use LLM servers, threat feeds and callbacks on private addresses and without https, such as a local Ollama. Only for an installation of your own: anyone who can sign up could make the server contact its internal network |
 | `DEFAULT_FAIL_MODE` | closed | Workspace fail_mode default |
 | `WORKSPACE_DEFAULT_DENY` | true | Default-deny permission model |
 | `GROQ_THRESHOLD` | 0.3 | Risk score to trigger Groq call |

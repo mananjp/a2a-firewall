@@ -266,7 +266,7 @@ def test_secrets_and_personal_data_never_reach_the_log(team: Team) -> None:
     http.post(
         "/v1/settings/llm",
         headers=me,
-        json={"provider": "openai", "base_url": f"https://u:{secret}@llm.test", "api_key": secret},
+        json={"provider": "openai", "base_url": f"https://llm.test/{secret}", "api_key": secret},
     ).raise_for_status()
     feed = {
         "name": "feed",

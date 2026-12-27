@@ -134,6 +134,11 @@ class Settings(BaseSettings):
     # Lets any signed-in user switch tier without paying. Local demos only.
     ENABLE_DEMO_BILLING: bool = False
 
+    # Lets workspaces use LLM servers, threat feeds and callbacks on private addresses and
+    # without https, such as a local Ollama. Only for installations of your own: with it,
+    # everyone who can sign up can make this server contact its internal network.
+    ALLOW_PRIVATE_URLS: bool = False
+
     # Review callback / webhook SSRF protection
     REVIEW_CALLBACK_ALLOWLIST: str = ""  # Comma-separated allowed domain suffixes/hostnames, e.g. "n8n.example.com,hooks.slack.com"
 

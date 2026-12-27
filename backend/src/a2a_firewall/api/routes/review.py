@@ -127,7 +127,7 @@ async def decide_review(
     await db.commit()
 
     if item.review_callback_url:
-        from a2a_firewall.core.network_security import validate_callback_url
+        from a2a_firewall.core.network_security import outbound_transport, validate_callback_url
 
         is_valid, reason = validate_callback_url(item.review_callback_url)
         if not is_valid:
@@ -143,7 +143,7 @@ async def decide_review(
             try:
                 import httpx
 
-                async with httpx.AsyncClient(timeout=5.0) as client:
+                async with httpx.AsyncClient(timeout=5.0, transport=outbound_transport()) as client:
                     await client.post(
                         item.review_callback_url,
                         json={

@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from a2a_firewall.api.deps import get_current_workspace_flexible
 from a2a_firewall.core.audit_logger import add_audit_entry, changes
 from a2a_firewall.core.byok_crypto import decrypt_api_key, encrypt_api_key, mask_api_key
+from a2a_firewall.core.network_security import outbound_transport, validate_outbound_url
 from a2a_firewall.core.provider_adapters import (
     DEFAULT_MODEL,
     ProviderConfig,
@@ -109,8 +110,15 @@ async def get_llm_config(
     )
 
 
+def _check_base_url(base_url: str | None) -> None:
+    if base_url and base_url.strip():
+        is_valid, reason = validate_outbound_url(base_url)
+        if not is_valid:
+            raise HTTPException(status_code=400, detail=f"base_url: {reason}")
+
+
 def _recorded_settings(cfg: WorkspaceLLMConfig) -> dict[str, Any]:
-    """What goes in the audit log. A URL can contain a password, so only its host does."""
+    """What goes in the audit log. A URL can contain a key, so only its host does."""
     return {
         "provider": cfg.provider,
         "model": cfg.model,
@@ -128,6 +136,7 @@ async def update_llm_config(
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     """Configure or update the workspace's Bring-Your-Own-Key LLM provider."""
+    _check_base_url(body.base_url)
     result = await db.execute(
         select(WorkspaceLLMConfig).where(WorkspaceLLMConfig.workspace_id == workspace.id)
     )
@@ -209,6 +218,7 @@ async def test_llm_connection(
         if body and body.base_url
         else (saved_cfg.base_url if saved_cfg and saved_cfg.base_url else "")
     )
+    _check_base_url(base_url)
     model: str | None = (
         body.model
         if body and body.model
@@ -241,6 +251,7 @@ async def test_llm_connection(
             model=model,
             base_url=base_url,
             timeout_seconds=5.0,
+            transport=outbound_transport(),
         ),
     )
 
