@@ -1,9 +1,9 @@
 """Data retention.
 
 Removes what is older than a workspace's retention windows and blanks the content
-of older messages. Violations, alerts and the audit log always keep their minimum
-period, so a message that such a violation refers to keeps its record, without the
-content, until the violation expires as well.
+of older messages, wherever it is quoted. Violations, alerts and the audit log always
+keep their minimum period, so a message that such a violation refers to keeps its record,
+without the content, until the violation expires as well.
 """
 
 from __future__ import annotations
@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import ColumnElement, and_, delete, exists, func, or_, select, update
+from sqlalchemy import ColumnElement, and_, delete, exists, func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from a2a_firewall.core.actor import FIREWALL, Actor
@@ -26,6 +26,7 @@ from a2a_firewall.db.models import (
     DataRetentionPolicy,
     ReviewItem,
     SOCAlert,
+    STIXObject,
     Task,
     TelemetryRow,
     TraceEvent,
@@ -41,6 +42,43 @@ MINIMUM_COMPLIANCE_DAYS = {
     "audit_logs": 365,  # 1 year minimum for financial & security audits (RBI/SOC2)
     "violations": 90,
     "soc_alerts": 90,
+}
+
+# What the details of a finding can quote from the message
+_QUOTING_DETAILS = [
+    "account",
+    "amount",
+    "beneficiary",
+    "declared_intent",
+    "decoded_sample",
+    "matched_text_redacted",
+    "message",
+    "probed_canary",
+    "rationale",
+    "resource_id",
+]
+# Other tables that quote a message: how to blank it, and which rows still need that
+_QUOTES = {
+    "violations": ("details = details - CAST(:quoting AS text[])", "details ?| :quoting"),
+    "soc_alerts": (
+        "details = details - CAST(:quoting AS text[]), "
+        "description = CASE WHEN details ? 'hint' THEN description END",
+        "details ?| :quoting",
+    ),
+    "telemetry_events": (
+        "payload_snapshot = NULL, groq_rationale = NULL, violations = "
+        "(SELECT coalesce(jsonb_agg(v - 'details'), '[]') FROM jsonb_array_elements(violations) v)",
+        "payload_snapshot IS NOT NULL OR groq_rationale IS NOT NULL "
+        "OR jsonb_path_exists(violations, '$[*].details')",
+    ),
+    "trace_events": (
+        "attributes = attributes - 'rationale_excerpt'",
+        "attributes ? 'rationale_excerpt'",
+    ),
+    "stix_objects": (
+        "stix_data = stix_data - 'x_a2a_payload_preview'",
+        "stix_data ? 'x_a2a_payload_preview'",
+    ),
 }
 
 
@@ -106,6 +144,10 @@ def _expired(workspace_id: uuid.UUID, policy: DataRetentionPolicy) -> _Expired:
         rows={
             "telemetry": (TelemetryRow, older(TelemetryRow, "telemetry")),
             "violations": (Violation, older(Violation, "violations")),
+            "threat_objects": (  # made from violations; those from feeds stay
+                STIXObject,
+                and_(older(STIXObject, "violations"), STIXObject.source == "firewall-inspection"),
+            ),
             "soc_alerts": (SOCAlert, older(SOCAlert, "soc_alerts")),
             "audit_logs": (AuditLog, older(AuditLog, "audit_logs")),
             "tasks": (Task, and_(older(Task, "tasks"), ~still_needed)),
@@ -171,7 +213,7 @@ async def execute_retention_purge(
         done = await db.execute(delete(model).where(condition))
         removed[f"{name}_purged"] = done.rowcount or 0
 
-    for name in ("telemetry", "violations", "soc_alerts", "audit_logs"):
+    for name in ("telemetry", "violations", "threat_objects", "soc_alerts", "audit_logs"):
         await remove(name)
 
     # What refers to a task goes before the task itself
@@ -195,12 +237,22 @@ async def execute_retention_purge(
         .values(
             payload={"_redacted": True, "_scrubbed_at": now.isoformat()},
             payload_size_bytes=0,
-            # Both can quote the message
+            resource_id=None,
             declared_intent=None,
             groq_rationale=None,
         ),
         execution_options={"synchronize_session": False},
     )
+    for table, (change, needed) in _QUOTES.items():
+        old = "workspace_id = :id AND created_at < :before"
+        await db.execute(
+            text(f"UPDATE {table} SET {change} WHERE {old} AND ({needed})"),
+            {
+                "id": workspace_id,
+                "before": expired.before["content"],
+                "quoting": _QUOTING_DETAILS,
+            },
+        )
     # A quarantine lasts until someone releases it
     await db.execute(
         delete(WorkflowInstance).where(

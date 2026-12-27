@@ -1174,12 +1174,6 @@ async def _emit_telemetry(
     elif any(v.get("layer") == "delegation" for v in violations):
         event_type = "a2a.scope_violation"
 
-    payload_snapshot = request_data.get("payload", {})
-    if isinstance(payload_snapshot, str):
-        payload_snapshot = {"raw": payload_snapshot[:500]}
-    elif isinstance(payload_snapshot, dict):
-        payload_snapshot = {k: str(v)[:200] for k, v in list(payload_snapshot.items())[:10]}
-
     event = TelemetryRow(
         event_id=str(uuid.uuid4()),
         event_type=event_type,
@@ -1198,7 +1192,6 @@ async def _emit_telemetry(
         latency_ms=total_ms,
         groq_called=groq_result is not None,
         groq_rationale=groq_result.get("rationale") if groq_result else None,
-        payload_snapshot=payload_snapshot,
         otel_trace_id=request_data.get("trace_id"),
         otel_span_id=request_data.get("parent_span_id"),
     )

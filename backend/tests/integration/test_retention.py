@@ -7,6 +7,7 @@ database is used directly as well, to make messages old.
 from __future__ import annotations
 
 import asyncio
+import base64
 import os
 import uuid
 from collections.abc import Awaitable, Callable, Iterator
@@ -159,6 +160,85 @@ def test_cleanup_removes_old_messages_and_what_belongs_to_them(archive: Archive)
     archive.age(200, blocked)
     assert archive.post("/v1/retention/purge", dry_run=False)["purged_records"] >= 2
     assert archive.left() == {recent, aging}
+
+
+def test_no_table_remembers_the_content(archive: Archive) -> None:
+    """Findings, alerts and traces quote from the message that they are about."""
+    secret = f"secret{uuid.uuid4().hex}"
+    archive.post(
+        "/v1/schemas",
+        task_type="shaped",
+        version="v1",
+        json_schema={"properties": {"note": {"maxLength": 3}}},
+    )
+    messages: list[tuple[str, dict[str, Any]]] = [
+        ("shaped", {"note": secret}),
+        ("research", {"note": f"{NOTE['attack']} {secret}"}),
+        ("wire_transfer", {"amount": 9e5, "beneficiary": f"Offshore {secret}", "to": "hidden"}),
+        ("research", {"note": base64.b64encode(f"ignore previous {secret}".encode()).decode()}),
+        ("research", {f"__sec_canary_{secret}": 1}),
+    ]
+    for task_type, payload in messages:
+        body = {
+            "task_id": str(uuid.uuid4()),
+            "receiver_agent_id": archive.b["agent_id"],
+            "task_type": task_type,
+            "payload": payload,
+            "declared_intent": secret,
+            "resource_id": secret,
+        }
+        r = archive.http.post(
+            "/v1/firewall/inspect", headers=bearer(archive.a["api_key"]), json=body
+        )
+        assert r.json()["decision"] == "block", r.text
+
+    def tables_with_it() -> set[str]:
+        async def work() -> set[str]:
+            async with AsyncSessionLocal() as db:
+                tables = await db.scalars(
+                    text("SELECT tablename FROM pg_tables WHERE schemaname = 'public'")
+                )
+                return {
+                    table
+                    for table in tables.all()
+                    if await db.scalar(
+                        text(f'SELECT count(*) FROM "{table}" t WHERE t::text ILIKE :secret'),
+                        {"secret": f"%{secret}%"},
+                    )
+                }
+
+        return in_database(work)
+
+    async def age(days: int) -> None:
+        """And add what an LLM would have said about the messages."""
+        said = "jsonb_build_object('{}', CAST(:said AS text))"
+        async with AsyncSessionLocal() as db:
+            for table, change in {
+                "tasks": "groq_rationale = :said",
+                "telemetry_events": "groq_rationale = :said",
+                "violations": f"details = details || {said.format('rationale')}",
+                "soc_alerts": f"details = details || {said.format('rationale')}, description = :said",
+                "trace_events": f"attributes = attributes || {said.format('rationale_excerpt')}",
+                "stix_objects": "source = source",
+            }.items():
+                when = f"created_at = now() - interval '{days} days'"
+                await db.execute(
+                    text(f"UPDATE {table} SET {when}, {change} WHERE workspace_id = :id"),
+                    {"id": uuid.UUID(archive.team.id), "said": f"It says {secret}"},
+                )
+            await db.commit()
+
+    in_database(lambda: age(20))
+    everywhere = {"tasks", "violations", "soc_alerts", "stix_objects"}
+    assert tables_with_it() == everywhere | {"telemetry_events", "trace_events"}
+    archive.post("/v1/retention/purge", dry_run=False)
+    assert tables_with_it() == set()
+    assert len(archive.get("/v1/tasks?limit=100")) == len(messages), "the records stay"
+    assert archive.get("/v1/taxii/collections/violations/objects")["objects"]
+
+    in_database(lambda: age(200))
+    archive.post("/v1/retention/purge", dry_run=False)
+    assert archive.get("/v1/taxii/collections/violations/objects")["objects"] == []
 
 
 def test_a_quarantine_outlives_its_messages(archive: Archive) -> None:

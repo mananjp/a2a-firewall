@@ -479,7 +479,8 @@ class TelemetryRow(Base):
     latency_ms: Mapped[int | None] = Column(Integer, default=0)  # type: ignore[assignment]
     groq_called: Mapped[bool | None] = Column(Boolean, default=False)  # type: ignore[assignment]
     groq_rationale: Mapped[str | None] = Column(Text, nullable=True)  # type: ignore[assignment]
-    payload_snapshot: Mapped[Any] = Column(JSONB, nullable=True)  # type: ignore[assignment]  # truncated payload for audit
+    # No longer written, as nothing reads it. Drop it once every server runs without it.
+    payload_snapshot: Mapped[Any] = Column(JSONB, nullable=True)  # type: ignore[assignment]
 
     created_at: Mapped[datetime | None] = Column(DateTime(timezone=True), default=datetime.utcnow)  # type: ignore[assignment]
 
