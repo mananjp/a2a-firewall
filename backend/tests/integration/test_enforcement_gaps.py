@@ -312,6 +312,10 @@ def _login(http: httpx.Client, email: str, password: str | None) -> httpx.Respon
     return http.post("/v1/auth/login", json={"email": email, "password": password})
 
 
+@pytest.mark.skipif(
+    os.environ.get("DEBUG", "").lower() == "true",
+    reason="Debug mode allows email-only sign-in; the unit tests cover both modes",
+)
 def test_workspace_without_password_cannot_be_opened_by_email(http: httpx.Client) -> None:
     email = _new_email()
     r = http.post("/v1/workspaces/register", json={"name": "w", "admin_email": email})

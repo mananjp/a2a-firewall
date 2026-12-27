@@ -11,10 +11,12 @@ Tests for the production password authentication system:
 from __future__ import annotations
 
 import pytest
+from fastapi import HTTPException
 
 # Test the auth helper functions directly
 from a2a_firewall.api.routes.auth import (
     MIN_PASSWORD_LENGTH,
+    _check_password,
     _hash_password,
     _validate_password,
     _verify_password,
@@ -68,6 +70,35 @@ class TestPasswordHashing:
         password = "p@$$w0rd!#%^&*()_+-=[]{}|;':\",./<>?"
         hashed = _hash_password(password)
         assert _verify_password(hashed, password) is True
+
+
+class TestSignIn:
+    """What it takes to open an existing workspace by email."""
+
+    @pytest.fixture(autouse=True)
+    def _production(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr("a2a_firewall.api.routes.auth.settings.DEBUG", False)
+
+    @pytest.mark.parametrize("guess", ["anything-at-all", "", None])
+    def test_no_password_is_not_an_open_door(self, guess: str | None) -> None:
+        """Without a stored password, knowing the email must not be enough."""
+        with pytest.raises(HTTPException) as refused:
+            _check_password(None, guess)
+        assert refused.value.status_code == 401
+
+    def test_stored_password_must_match(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A stored password is always checked, even in debug mode."""
+        stored = _hash_password("the-right-password")
+        for debug in (False, True):
+            monkeypatch.setattr("a2a_firewall.api.routes.auth.settings.DEBUG", debug)
+            _check_password(stored, "the-right-password")
+            for guess in ("wrong-password", "", None):
+                with pytest.raises(HTTPException):
+                    _check_password(stored, guess)
+
+    def test_local_development_allows_email_only(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr("a2a_firewall.api.routes.auth.settings.DEBUG", True)
+        _check_password(None, None)
 
 
 class TestPasswordValidation:
