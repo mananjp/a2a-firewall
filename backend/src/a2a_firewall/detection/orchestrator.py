@@ -1003,7 +1003,7 @@ async def run_inspection(
 
     result = await _save_and_return(
         decision,
-        None,
+        _reason(decision, rule_result, violations),
         request_data,
         sender,
         workspace,
@@ -1034,16 +1034,9 @@ async def run_inspection(
                     f"{request_data.get('task_id')}:{request_data.get('_delegation_token_compact')}".encode()
                 ).hexdigest()
 
-            # Create SOC alert for the most severe violation
-            worst = max(
-                violations,
-                key=lambda v: {"critical": 4, "high": 3, "medium": 2, "low": 1}.get(
-                    v.get("severity", "low"), 0
-                ),
-            )
             await create_soc_alert(
                 workspace_id=workspace.id,
-                violation=worst,
+                violation=_most_severe(violations),
                 task_id=uuid.UUID(request_data["task_id"]),
                 risk_score=risk_score,
                 chain_hash=_chain_hash,
@@ -1203,6 +1196,24 @@ async def _emit_telemetry(
     )
     db.add(event)
     await db.commit()
+
+
+def _most_severe(violations: list[dict[str, Any]]) -> dict[str, Any]:
+    severity = {"critical": 4, "high": 3, "medium": 2, "low": 1}
+    return max(violations, key=lambda v: severity.get(v.get("severity", "low"), 0))
+
+
+def _reason(
+    decision: str, rule_result: dict[str, Any], violations: list[dict[str, Any]]
+) -> str | None:
+    """What the sender of a message that was stopped is told, next to the violations."""
+    if decision == "allow":
+        return None
+    if rule_result.get("matched_rule_action") == decision:
+        return str(rule_result["matched_rule_reason"])
+    if decision == "review":
+        return None  # the violations say it, and a person looks at it
+    return _most_severe(violations)["violation_type"] if violations else "risk_threshold_exceeded"
 
 
 async def _save_and_return(

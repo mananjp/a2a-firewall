@@ -107,6 +107,7 @@ async def run_rules(
     risk_delta = 0.0
     matched_rule_id: str | None = None
     matched_rule_action: str | None = None
+    matched_rule_reason: str | None = None
 
     payload = request_data.get("payload", {})
     payload_str = searchable_text(payload).lower()
@@ -299,6 +300,7 @@ async def run_rules(
             continue
         matched_rule_id = str(rule.id)
         matched_rule_action = rule.action if rule.action else None
+        matched_rule_reason = rule.block_reason or f"policy: {rule.name}"
         if rule.action == "block":
             violations.append(
                 {
@@ -316,6 +318,7 @@ async def run_rules(
         "risk_delta": risk_delta,
         "matched_rule_id": matched_rule_id,
         "matched_rule_action": matched_rule_action,
+        "matched_rule_reason": matched_rule_reason,
     }
 
 

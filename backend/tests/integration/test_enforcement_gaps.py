@@ -212,6 +212,36 @@ def test_signature_enforced_over_http(http: httpx.Client, mesh: dict[str, Any]) 
     assert (tampered["decision"], tampered["block_reason"]) == ("block", "message_hash_mismatch")
 
 
+def test_the_sender_is_told_why_a_message_was_stopped(
+    http: httpx.Client, mesh: dict[str, Any]
+) -> None:
+    def policy(name: str, **extra: Any) -> None:
+        r = http.post(
+            "/v1/policies",
+            headers=_auth(mesh["ws_key"]),
+            json={"priority": 5, "name": name, "task_type": name, **extra},
+        )
+        assert r.status_code == 200, r.text
+
+    def reason(**message: Any) -> tuple[str, str | None]:
+        answer = _inspect(http, mesh, **message)
+        return answer["decision"], answer["block_reason"]
+
+    policy("payment", action="block", block_reason="Payments need a ticket")
+    policy("export", action="block")
+    policy("refund", action="review", block_reason="Refunds are checked by finance")
+    ordinary = {"q": "summarise"}
+    assert reason(task_type="payment", payload=ordinary) == ("block", "Payments need a ticket")
+    assert reason(task_type="export", payload=ordinary) == ("block", "policy: export")
+    assert reason(task_type="refund", payload=ordinary) == (
+        "review",
+        "Refunds are checked by finance",
+    )
+    assert reason(payload=ordinary) == ("allow", None)
+    attack = {"id": "1' UNION SELECT password FROM users --"}
+    assert reason(payload=attack) == ("block", "sql_injection")
+
+
 # --- IP allowlist ------------------------------------------------------------
 
 ADMIN_IP = "198.51.100.7"
